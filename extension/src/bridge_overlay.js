@@ -6789,11 +6789,16 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     } catch {}
   }
-  loadPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths, globalThis.sessionStorage);
-  loadPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
-  for (const p of state.deactivatedChatPaths) {
-    state.activatedChatPaths.delete(p);
+  function reloadActivationPathSets() {
+    state.activatedChatPaths.clear();
+    state.deactivatedChatPaths.clear();
+    loadPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths, globalThis.sessionStorage);
+    loadPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
+    for (const p of state.deactivatedChatPaths) {
+      state.activatedChatPaths.delete(p);
+    }
   }
+  reloadActivationPathSets();
 
   function persistPathSet(key, targetSet, maxItems = 100) {
     try {
@@ -7082,9 +7087,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const editor = findComposerEditor(document, cachedFound?.pill || null);
     const inDraft = Boolean(editor && hasConnectorMentionInEditor(editor, effectiveConnectorName()));
     state.connectorDraftActive = inDraft;
-    if (inDraft && isHomeUrlPath(location.pathname || "/")) {
-      state.pendingHomeActivatedAt = Date.now();
-    }
     const next = isConnectorActiveNow();
     if (!prev && next && inDraft) {
       triggerActivateMorph();
@@ -7152,10 +7154,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         }
         const wasActivated = isConnectorActiveNow();
         state.connectorDraftActive = true;
-        const curPath = location.pathname || "/";
-        if (isHomeUrlPath(curPath)) {
-          state.pendingHomeActivatedAt = Date.now();
-        }
+        // pendingHomeActivatedAt is set strictly on actual send in commitPendingDraftActivation()
         if (!wasActivated || res.status === "activated") {
           triggerActivateMorph();
         }
@@ -8143,7 +8142,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         isHomeUrlPath(prevPath) &&
         !standalone &&
         state.pendingHomeActivatedAt > 0 &&
-        Date.now() - state.pendingHomeActivatedAt < 10 * 60 * 1000
+        Date.now() - state.pendingHomeActivatedAt < 180 * 1000
       ) {
         markChatPathActivated(curPath);
         state.pendingHomeActivatedAt = 0;
@@ -14346,10 +14345,18 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     ) {
       return;
     }
-    const clickedBtn = target?.closest?.("button");
+    const clickedBtn = target?.closest?.("button, [role='button']");
     if (clickedBtn) {
       const btnHint = `${clickedBtn.getAttribute?.("aria-label") || ""} ${clickedBtn.textContent || ""}`.toLowerCase();
-      if (btnHint.includes("send") || btnHint.includes("发送") || clickedBtn.className?.includes?.("send")) {
+      if (
+        btnHint.includes("send") ||
+        btnHint.includes("发送") ||
+        btnHint.includes("送信") ||
+        btnHint.includes("senden") ||
+        btnHint.includes("enviar") ||
+        btnHint.includes("submit") ||
+        String(clickedBtn.className || "").toLowerCase().includes("send")
+      ) {
         if (state.connectorDraftActive) commitPendingDraftActivation();
         turnProgressTracker.markPendingSend();
         markBgTurnPendingStart();
@@ -14415,11 +14422,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     scanRevealablePaths();
     scanFileCardBlocks();
     scanDomMcpActivity();
+    reloadActivationPathSets();
     syncConnectorActiveState(true);
     if (transport.mode === "extension" && !state.loading) {
       refreshAll(false, true);
     }
   };
+  const onStorageSync = (ev) => {
+    if (destroyed) return;
+    if (!ev || ev.key === ACTIVATED_PATHS_KEY || ev.key === DEACTIVATED_PATHS_KEY || ev.key === null) {
+      reloadActivationPathSets();
+      syncConnectorActiveState(true);
+    }
+  };
+  window.addEventListener("storage", onStorageSync);
   document.addEventListener("visibilitychange", onVisibilityChange);
 
   if (!desktop) routeWatchTimer = setInterval(() => {
@@ -14601,6 +14617,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     window.removeEventListener("beforeunload", onPageHide);
     document.removeEventListener("transitionend", onTransitionEnd, true);
     document.removeEventListener("click", onPageClick, true);
+    window.removeEventListener("storage", onStorageSync);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     observer.disconnect();
     pillResizeObserver?.disconnect();
