@@ -999,8 +999,16 @@ export class TurnProgressTracker {
         }
         this.pendingTurnStart = null;
 
+        // Only resume a frozen turn when it matches the same query and its idle gap since endedAt
+        // stays within TURN_PROGRESS_STALE_LIVE_MS (so a genuine 30-min turn that pauses for 2 min keeps
+        // its rendered timeline/plan, while an overnight/stale frozen slot or a new query resets cleanly).
+        const sameQuery =
+          !alreadyFrozen?.queryHash ||
+          !latestId.queryHash ||
+          alreadyFrozen.queryHash === latestId.queryHash;
         const canResumeFrozen =
-          alreadyFrozen &&
+          Boolean(alreadyFrozen) &&
+          sameQuery &&
           (alreadyFrozen.endedAt === null || now - alreadyFrozen.endedAt <= TURN_PROGRESS_STALE_LIVE_MS);
 
         if (canResumeFrozen) {
@@ -1010,12 +1018,18 @@ export class TurnProgressTracker {
           this.activeTurn = alreadyFrozen;
         } else {
           if (alreadyFrozen) {
-            // 超过 15 分钟的旧冻结轮次不再沿用旧 startedAt，避免跨夜出现「用时 770 分」与历史广播串台
+            // 超过 15 分钟的旧冻结轮次（或同槽位新 query）不再沿用旧 startedAt 与旧状态，避免跨夜出现「用时 770 分」、旧阶段/红点残留与历史广播串台
+            alreadyFrozen.turnIndex = latestId.turnIndex;
+            alreadyFrozen.queryHash = latestId.queryHash;
             alreadyFrozen.startedAt = startTs;
             alreadyFrozen.startedFromSend = fromSend;
             alreadyFrozen.status = "live";
             alreadyFrozen.endedAt = null;
             alreadyFrozen.elapsedMs = 0;
+            alreadyFrozen.latestProgressId = "";
+            alreadyFrozen.stage = "explore";
+            alreadyFrozen.step = "";
+            alreadyFrozen.needAttention = false;
             alreadyFrozen.timeline = [];
             alreadyFrozen.plan = [];
             alreadyFrozen.claimedProgressIds = [];
