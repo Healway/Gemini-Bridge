@@ -286,7 +286,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         capabilities["desktopSecretUrl"] = isinstance(prefs, dict) and prefs.get("authMode") == "secret-url"
     summary = store.dashboard(instance) if store else {
         "connections": [], "policies": [], "pendingCount": 0, "activeApprovalScopes": [],
-        "activeCalls": [], "lastToolCall": None,
+        "activeCalls": [], "lastToolCall": None, "ticketRejections": [],
     }
     if capabilities.get("command"):
         for row in summary["policies"]:

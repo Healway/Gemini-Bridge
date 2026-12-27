@@ -4,6 +4,7 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
@@ -20,6 +21,11 @@ SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 CHAT_PATH = re.compile(r"/(?:u/\d+/)?(?:app/(?P<chat_id>[\w-]{1,160})|agent)")
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
+_TICKET_REJECT_FALLBACK_LOCK = threading.Lock()
+_TICKET_REJECT_THROTTLE_SEC = 5.0
+_TICKET_REJECT_BUSY_RETRY_SEC = 0.5
+_TICKET_REJECT_CACHE_TTL_SEC = 300.0
+_TICKET_REJECT_CACHE_MAX = 256
 
 
 def client_connected(directory, instance):
@@ -101,6 +107,8 @@ class Store(NoteRouting):
         self.note_instance = note_instance
         self.path = path
         self.directory = Path(path).parent
+        self._ticket_reject_lock = threading.Lock()
+        self._ticket_reject_last_ts = {}
         _ensure_wal_mode(self.path)
         for attempt in range(25):
             try:
@@ -161,6 +169,8 @@ class Store(NoteRouting):
             "project TEXT, stage TEXT NOT NULL, summary TEXT NOT NULL, step TEXT, plan_json TEXT, "
             "need_attention INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
             "CREATE INDEX IF NOT EXISTS progress_updates_recent ON progress_updates(instance,created_at DESC)",
+            "CREATE TABLE IF NOT EXISTS ticket_rejections("
+            "cid TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0, rejected_at REAL NOT NULL)",
         )
         with self.tx() as db:
             for stmt in ddl:
@@ -495,12 +505,63 @@ class Store(NoteRouting):
                 }
         return None
 
+    def _record_ticket_rejection(self, cid):
+        if not isinstance(cid, str) or not cid:
+            return
+        now = time.time()
+        lock = getattr(self, "_ticket_reject_lock", _TICKET_REJECT_FALLBACK_LOCK)
+        with lock:
+            last_map = getattr(self, "_ticket_reject_last_ts", None)
+            if not isinstance(last_map, dict):
+                last_map = {}
+                self._ticket_reject_last_ts = last_map
+            if now - float(last_map.get(cid, 0.0)) < _TICKET_REJECT_THROTTLE_SEC:
+                return
+            last_map[cid] = now
+            if len(last_map) > _TICKET_REJECT_CACHE_MAX:
+                expired = [k for k, ts in last_map.items() if now - float(ts) > _TICKET_REJECT_CACHE_TTL_SEC]
+                for k in expired:
+                    last_map.pop(k, None)
+                if len(last_map) > _TICKET_REJECT_CACHE_MAX:
+                    overflow = len(last_map) - _TICKET_REJECT_CACHE_MAX
+                    for k, _ in sorted(last_map.items(), key=lambda kv: float(kv[1]))[:overflow]:
+                        last_map.pop(k, None)
+        db = None
+        try:
+            db = sqlite3.connect(self.path, timeout=0.05, isolation_level=None)
+            db.execute("PRAGMA busy_timeout=50")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO ticket_rejections(cid, seq, rejected_at) VALUES (?, 1, ?) "
+                "ON CONFLICT(cid) DO UPDATE SET seq = seq + 1, rejected_at = excluded.rejected_at",
+                (cid, now),
+            )
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            if db is not None:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            with lock:
+                cur_map = getattr(self, "_ticket_reject_last_ts", None)
+                if isinstance(cur_map, dict) and cur_map.get(cid) == now:
+                    cur_map[cid] = now - (_TICKET_REJECT_THROTTLE_SEC - _TICKET_REJECT_BUSY_RETRY_SEC)
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except sqlite3.Error:
+                    pass
+
     def check_chat_ticket(self, cid, token):
         with self.read_tx() as db:
             if token is None and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
                 return None
             if session := self.resolve_chat_session(db, cid, token):
                 return session
+        self._record_ticket_rejection(cid)
         raise PermissionError(self._text("session.ticket_required"))
 
     def _stale_session_approvals(self, db, instance, token):
@@ -1181,6 +1242,18 @@ class Store(NoteRouting):
                 "pendingCount": db.execute(
                     "SELECT count(*) FROM approvals WHERE status='pending'"
                 ).fetchone()[0],
+                "ticketRejections": [
+                    {
+                        "connectionId": r["cid"],
+                        "seq": r["seq"],
+                        "rejectedAt": stamp(r["rejected_at"]),
+                    }
+                    for r in db.execute(
+                        "SELECT t.cid, t.seq, t.rejected_at FROM ticket_rejections t "
+                        "WHERE t.cid IN (SELECT cid FROM connected_links WHERE instance=?)",
+                        (instance,),
+                    )
+                ],
             }
 
     def approvals(self, cursor=None):

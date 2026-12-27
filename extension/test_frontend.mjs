@@ -6788,6 +6788,257 @@ function makeDoc(...cards) {
   assert.equal(mismatched.size, 0, "提问指纹不同的新槽位不得被旧存档按 turnIndex 硬贴占用");
 }
 
+// Auto-rebind session ticket on backend ticket_required rejection (e.g. after context compaction).
+{
+  const token = "GB-7788-99AA-BBCC";
+  const name = "Gemini Bridge";
+  const makeRebindScene = (pathname, { menuItems = [name] } = {}) => {
+    const editor = new MockElement("div", { contenteditable: "true", role: "textbox" });
+    const line = new MockElement("p");
+    editor.append(line);
+    const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" }).append(editor);
+    const prevArt = new MockElement("article");
+    const prevTurn = new MockElement("section", { "aria-label": "你" }, "@" + name + " 会话编号：" + token);
+    prevArt.append(prevTurn);
+    const doc = makeDoc(prevArt, pill);
+    doc.visibilityState = "visible";
+    let selectCount = 0;
+    doc.execCommand = (cmd, _ui, text) => {
+      if (cmd !== "insertText") return false;
+      line.textContent += text;
+      if (text === "@") {
+        for (const label of menuItems) {
+          const item = new MockElement("div", { role: "option" }, label);
+          item.addEventListener("click", () => {
+            selectCount += 1;
+            doc.querySelectorAll('[role="option"]').forEach((n) => n.remove());
+            line.textContent = "\ufeff" + label + "\ufeff ";
+          });
+          doc.body.append(item);
+        }
+      }
+      return true;
+    };
+    globalThis.document = doc;
+    globalThis.location = { pathname };
+    return { doc, editor, line, pill, getSelectCount: () => selectCount };
+  };
+
+  const scene = makeRebindScene("/app/auto-rebind-ticket-test");
+  const dashboard = await new MockWorkbenchBackend("single_workspace").getDashboard();
+  dashboard.capabilities.sessionTickets = true;
+  dashboard.service.origin = "https://env-a.example";
+  const cid = dashboard.connections[0].id;
+  dashboard.chatSessions = [{ connectionId: cid, chatPath: "/app/auto-rebind-ticket-test", sessionToken: token }];
+  dashboard.ticketRejections = [{ connectionId: cid, seq: 1, rejectedAt: new Date().toISOString() }];
+  let ticketCalls = 0;
+  const ov = mountGeminiBridgeOverlay({
+    shadowMode: "open",
+    transport: {
+      mode: "extension",
+      defaultConnectorName: name,
+      getDashboard: async () => dashboard,
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [] }),
+      chatTicket: async () => {
+        ticketCalls += 1;
+        return { sessionToken: token };
+      },
+    },
+  });
+  try {
+    const topHost = () => scene.doc.querySelector('[data-gemini-bridge-host="top"]');
+    const toastNodes = () => topHost()?._shadow?.querySelectorAll(".gb-toast") || [];
+
+    // 1) Initial refresh only records baseline seq=1 -> must NOT auto-rebind historical rejection.
+    await ov.refresh();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ticketCalls, 0, "initial baseline rejection must not trigger auto-rebind");
+    assert.equal(scene.editor.textContent.trim(), "");
+
+    // 2) Hidden tab advances baseline without triggering, even after returning visible within 60s.
+    scene.doc.visibilityState = "hidden";
+    dashboard.ticketRejections = [{ connectionId: cid, seq: 2, rejectedAt: new Date().toISOString() }];
+    await ov.refresh();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ticketCalls, 0, "hidden tab must not auto-rebind");
+    scene.doc.visibilityState = "visible";
+    await ov.refresh();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ticketCalls, 0, "hidden-tab rejection must not fire late after tab becomes visible");
+
+    // 3) Visible tab with fresh rejection seq=3 on an active chat -> auto-rebinds ticket with a single auto-rebind toast.
+    dashboard.ticketRejections = [{ connectionId: cid, seq: 3, rejectedAt: new Date().toISOString() }];
+    await ov.refresh();
+    for (let i = 0; i < 40 && ticketCalls === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(ticketCalls >= 1, "fresh rejection on active chat must trigger auto-rebind");
+    assert.ok(scene.editor.textContent.includes("会话编号：" + token), "editor must receive re-inserted session token");
+    assert.equal(scene.getSelectCount(), 1, "connector chip must be selected once");
+    const toasts = toastNodes();
+    assert.equal(toasts.length, 1, "auto-rebind must emit only a single toast");
+    assert.ok(
+      toasts[0].textContent.includes("自动重填") || toasts[0].textContent.includes("re-inserted"),
+      "single toast must be toastAutoRebindTicket, not toastTokenFilled"
+    );
+
+    // 4) Cooldown guard on distinct seq=4 advances baseline (no late fire after cooldown expires).
+    scene.line.textContent = "";
+    const beforeCd = ticketCalls;
+    dashboard.ticketRejections = [{ connectionId: cid, seq: 4, rejectedAt: new Date().toISOString() }];
+    await ov.refresh();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(ticketCalls, beforeCd, "cooldown rejection must not trigger immediately");
+
+    // 5) Clearing draft after cooldown does not fire seq=4 late, and non-empty draft advances baseline for seq=5.
+    const origNow = Date.now;
+    try {
+      Date.now = () => origNow() + 20_000;
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeCd, "cooldown rejection must not fire late after cooldown");
+
+      scene.line.textContent = "keep my draft";
+      dashboard.ticketRejections = [{ connectionId: cid, seq: 5, rejectedAt: new Date().toISOString() }];
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeCd, "non-empty draft must block auto-rebind");
+      assert.equal(scene.line.textContent, "keep my draft");
+
+      // Clearing draft within 60s must NOT trigger the already-seen seq=5.
+      scene.line.textContent = "";
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeCd, "clearing draft must not trigger earlier rejection late");
+
+      // 6) Mid-generation defers without stealing focus; finishing in the same chat triggers auto-rebind.
+      const busyResp = new MockElement("model-response", { "aria-busy": "true" });
+      busyResp._rect = { left: 10, top: 10, width: 120, height: 24, right: 130, bottom: 34 };
+      scene.doc.body.append(busyResp);
+      dashboard.ticketRejections = [{ connectionId: cid, seq: 6, rejectedAt: new Date().toISOString() }];
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeCd, "mid-generation must not steal focus or auto-rebind");
+
+      busyResp.remove();
+      await ov.refresh();
+      for (let i = 0; i < 40 && ticketCalls <= beforeCd; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(ticketCalls > beforeCd, "after generation ends in the same chat, deferred rejection auto-rebinds");
+      assert.ok(scene.editor.textContent.includes("会话编号：" + token));
+
+      // 7) Chat switch clears baseline so a pending rejection from chat A cannot fire in chat B.
+      const beforeSwitch = ticketCalls;
+      scene.line.textContent = "";
+      const busyResp2 = new MockElement("model-response", { "aria-busy": "true" });
+      busyResp2._rect = { left: 10, top: 10, width: 120, height: 24, right: 130, bottom: 34 };
+      scene.doc.body.append(busyResp2);
+      Date.now = () => origNow() + 45_000;
+      dashboard.ticketRejections = [{ connectionId: cid, seq: 7, rejectedAt: new Date().toISOString() }];
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeSwitch);
+      busyResp2.remove();
+      globalThis.location.pathname = "/app/auto-rebind-other-chat";
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeSwitch, "chat switch must reset baseline and prevent cross-chat delayed fire");
+
+      // 8) Different backend origin isolates baseline by ${origin}::${cid}.
+      dashboard.service.origin = "https://env-b.example";
+      dashboard.ticketRejections = [{ connectionId: cid, seq: 10, rejectedAt: new Date().toISOString() }];
+      await ov.refresh();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ticketCalls, beforeSwitch, "new origin must establish its own baseline without firing");
+    } finally {
+      Date.now = origNow;
+    }
+  } finally {
+    ov.destroy();
+  }
+
+  // 9) Silent failure must not open connectorPicker or emit error toast.
+  const failScene = makeRebindScene("/app/auto-rebind-silent-fail", { menuItems: ["Gmail", "Drive"] });
+  const failDash = await new MockWorkbenchBackend("single_workspace").getDashboard();
+  failDash.capabilities.sessionTickets = true;
+  failDash.service.origin = "https://env-fail.example";
+  const failCid = failDash.connections[0].id;
+  failDash.chatSessions = [{ connectionId: failCid, chatPath: "/app/auto-rebind-silent-fail", sessionToken: token }];
+  failDash.ticketRejections = [{ connectionId: failCid, seq: 1, rejectedAt: new Date().toISOString() }];
+  let failTicketCalls = 0;
+  const failOv = mountGeminiBridgeOverlay({
+    shadowMode: "open",
+    transport: {
+      mode: "extension",
+      defaultConnectorName: name,
+      getDashboard: async () => failDash,
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [] }),
+      chatTicket: async () => {
+        failTicketCalls += 1;
+        return { sessionToken: token };
+      },
+    },
+  });
+  try {
+    await failOv.refresh();
+    await new Promise((r) => setTimeout(r, 30));
+    failDash.ticketRejections = [{ connectionId: failCid, seq: 2, rejectedAt: new Date().toISOString() }];
+    await failOv.refresh();
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(failTicketCalls, 0, "unmatched connector during silent auto-rebind must not insert ticket");
+    const topFail = failScene.doc.querySelector('[data-gemini-bridge-host="top"]');
+    assert.equal(topFail?._shadow?.querySelector('[data-card="connector-picker"]'), null, "silent failure must not open connectorPicker");
+    assert.equal(topFail?._shadow?.querySelectorAll(".gb-toast")?.length || 0, 0, "silent failure must not emit error toast");
+  } finally {
+    failOv.destroy();
+  }
+
+  // 10) Desktop console (non-toolbarOnly) and reviewOnly modes must never auto-rebind.
+  for (const extraTransport of [
+    { mode: "desktop", toolbarOnly: false },
+    { mode: "extension", reviewOnly: true },
+  ]) {
+    const modeScene = makeRebindScene("/app/auto-rebind-mode-guard");
+    const modeDash = await new MockWorkbenchBackend("single_workspace").getDashboard();
+    modeDash.capabilities.sessionTickets = true;
+    modeDash.service.origin = "https://env-mode.example";
+    const modeCid = modeDash.connections[0].id;
+    modeDash.chatSessions = [{ connectionId: modeCid, chatPath: "/app/auto-rebind-mode-guard", sessionToken: token }];
+    modeDash.ticketRejections = [{ connectionId: modeCid, seq: 1, rejectedAt: new Date().toISOString() }];
+    let modeTicketCalls = 0;
+    const modeOv = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        ...extraTransport,
+        defaultConnectorName: name,
+        getDashboard: async () => modeDash,
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [] }),
+        chatTicket: async () => {
+          modeTicketCalls += 1;
+          return { sessionToken: token };
+        },
+      },
+    });
+    try {
+      await modeOv.refresh();
+      await new Promise((r) => setTimeout(r, 30));
+      modeDash.ticketRejections = [{ connectionId: modeCid, seq: 2, rejectedAt: new Date().toISOString() }];
+      await modeOv.refresh();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(modeTicketCalls, 0, `${extraTransport.mode}/reviewOnly=${Boolean(extraTransport.reviewOnly)} must not auto-rebind`);
+      assert.equal(modeScene.editor.textContent.trim(), "");
+    } finally {
+      modeOv.destroy();
+    }
+  }
+}
+
 // 浏览器插件（无桌面胶囊，如 Linux）下的连接选项卡片渲染与保存测试
 {
   const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
