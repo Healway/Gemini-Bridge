@@ -383,6 +383,226 @@ class TunnelReliabilityTests(unittest.TestCase):
         desktop_ui._monitor_tunnel(done, "https://test.example", 47645, lambda _: None, initial_delay=12)
         self.assertEqual(waits, [12])
 
+    def test_health_ready_skips_direct_fallback_when_stopped(self):
+        import httpx
+
+        calls = []
+        stop = threading.Event()
+
+        def fake_stream(method, url, *, timeout, trust_env, follow_redirects, headers):
+            calls.append((url, trust_env))
+            stop.set()
+            raise httpx.ConnectTimeout("proxy stalled")
+
+        with patch("httpx.stream", side_effect=fake_stream):
+            self.assertFalse(desktop_ui._health_ready("https://bridge.example", stop_event=stop))
+        self.assertEqual(calls, [("https://bridge.example/healthz", True)])
+
+    def test_named_tunnel_waits_for_registration_and_supports_stop_event(self):
+        # 1. Returns promptly once cloudflared logs "Registered tunnel connection".
+        class _RegisteringStdout:
+            def __init__(self):
+                self._gate = threading.Event()
+                self._step = 0
+
+            def read1(self, _size):
+                self._step += 1
+                if self._step == 1:
+                    time.sleep(0.05)
+                    return b"2026-12-29T00:00:00Z INF Registered tunnel connection connIndex=0\n"
+                self._gate.wait(2.0)
+                return b""
+
+            def release(self):
+                self._gate.set()
+
+        reg_stdout = _RegisteringStdout()
+        reg_proc = MagicMock()
+        reg_proc.poll.return_value = None
+        reg_proc.stdout = reg_stdout
+        try:
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+                patch("gemini_bridge.cli._cleanup_stale_managed_tunnel"),
+                patch("gemini_bridge.cli._find_external_cloudflared_pids", return_value=[]),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job"),
+                patch("gemini_bridge.cli._record_managed_tunnel"),
+                patch("subprocess.Popen", return_value=reg_proc),
+            ):
+                t0 = time.monotonic()
+                origin, proc = bridge_cli.start_named_tunnel_process(
+                    "tok-123", "https://mcp.example.com", 47645, ready_timeout=5.0
+                )
+                elapsed = time.monotonic() - t0
+            self.assertEqual(origin, "https://mcp.example.com")
+            self.assertIs(proc, reg_proc)
+            self.assertLess(elapsed, 1.5)
+        finally:
+            reg_stdout.release()
+
+        # 2. Cancels promptly and stops the subprocess when stop_event is set while waiting.
+        class _BlockingStdout:
+            def __init__(self):
+                self._gate = threading.Event()
+
+            def read1(self, _size):
+                self._gate.wait(5.0)
+                return b""
+
+            def release(self):
+                self._gate.set()
+
+        block_stdout = _BlockingStdout()
+        cancel_proc = MagicMock()
+        cancel_proc.poll.return_value = None
+        cancel_proc.stdout = block_stdout
+        stop = threading.Event()
+        threading.Timer(0.08, stop.set).start()
+        try:
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+                patch("gemini_bridge.cli._cleanup_stale_managed_tunnel"),
+                patch("gemini_bridge.cli._find_external_cloudflared_pids", return_value=[]),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job"),
+                patch("gemini_bridge.cli._record_managed_tunnel"),
+                patch("gemini_bridge.cli.stop_tunnel_process") as stop_mock,
+                patch("subprocess.Popen", return_value=cancel_proc),
+            ):
+                with self.assertRaises(InterruptedError):
+                    bridge_cli.start_named_tunnel_process(
+                        "tok-123", "https://mcp.example.com", 47645, stop_event=stop, ready_timeout=5.0
+                    )
+                stop_mock.assert_called_once_with(cancel_proc)
+        finally:
+            block_stdout.release()
+
+        # 3. Falls back gracefully if ready_timeout elapses while the process stays alive.
+        slow_stdout = _BlockingStdout()
+        slow_proc = MagicMock()
+        slow_proc.poll.return_value = None
+        slow_proc.stdout = slow_stdout
+        try:
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+                patch("gemini_bridge.cli._cleanup_stale_managed_tunnel"),
+                patch("gemini_bridge.cli._find_external_cloudflared_pids", return_value=[]),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job"),
+                patch("gemini_bridge.cli._record_managed_tunnel"),
+                patch("subprocess.Popen", return_value=slow_proc),
+            ):
+                origin, proc = bridge_cli.start_named_tunnel_process(
+                    "tok-123", "https://mcp.example.com", 47645, ready_timeout=0.05
+                )
+            self.assertEqual(origin, "https://mcp.example.com")
+            self.assertIs(proc, slow_proc)
+        finally:
+            slow_stdout.release()
+
+    def test_monitor_debounces_single_transient_health_failure(self):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        reports = []
+        ready = threading.Event()
+        second = threading.Event()
+
+        def monitor(done, url, port, report, **_kwargs):
+            reports.append(report)
+            (ready if len(reports) == 1 else second).set()
+
+        def run(directory, args, *, mode, on_ready, stop_event, origin_provider):
+            changed = threading.Event()
+            app = SimpleNamespace(switch=lambda url: changed.set())
+            service = SimpleNamespace(should_exit=False, started=True, config=SimpleNamespace(app=app))
+            url = origin_provider(args.port)
+            while not stop_event.is_set():
+                changed.clear()
+                on_ready(url, service, "/mcp", args.auth)
+                while not changed.wait(.01) and not stop_event.is_set():
+                    pass
+                url = origin_provider(args.port)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(desktop_ui, "_monitor_tunnel", side_effect=monitor),
+            patch.object(bridge_cli, "start_named_tunnel_process", return_value=("https://mcp.example.com", proc)) as start_named,
+            patch.object(bridge_cli, "stop_tunnel_process"),
+            patch.object(bridge_cli, "run", side_effect=run),
+            patch.object(desktop_ui, "RETRY_DELAY", .02),
+        ):
+            ctrl = desktop_ui.ServiceController(Path(tmp))
+            try:
+                ctrl.start({
+                    "mode": "tunnel",
+                    "port": 47645,
+                    "origin": "https://mcp.example.com",
+                    "tunnelToken": "tok-123",
+                    "tunnelProvider": "cloudflare",
+                })
+                self.assertTrue(ready.wait(2))
+                reports[0](0)
+                self.assertEqual(ctrl.status()["tunnelWarning"], "")
+
+                # Single transient probe failure must not surface a warning or rebuild the tunnel.
+                reports[0](1)
+                self.assertEqual(ctrl.status()["tunnelWarning"], "")
+                self.assertEqual(start_named.call_count, 1)
+
+                # Consecutive second failure surfaces the warning without tearing down yet.
+                reports[0](2)
+                self.assertTrue(ctrl.status()["tunnelWarning"])
+                self.assertEqual(start_named.call_count, 1)
+
+                # Recovery clears the warning.
+                reports[0](0)
+                self.assertEqual(ctrl.status()["tunnelWarning"], "")
+
+                # Reaching Named Tunnel's threshold (5) rebuilds the tunnel.
+                reports[0](5)
+                self.assertTrue(second.wait(2))
+                self.assertEqual(start_named.call_count, 2)
+            finally:
+                ctrl.stop()
+
+    def test_relay_failure_does_not_suggest_tailscale_or_mention_cloudflare(self):
+        def run(directory, args, *, mode, on_ready, stop_event, origin_provider):
+            changed = threading.Event()
+            app = SimpleNamespace(switch=lambda url: changed.set())
+            service = SimpleNamespace(should_exit=False, started=True, config=SimpleNamespace(app=app))
+            url = origin_provider(args.port)
+            while not stop_event.is_set():
+                changed.clear()
+                on_ready(url, service, "/mcp", args.auth)
+                while not changed.wait(.01) and not stop_event.is_set():
+                    pass
+                url = origin_provider(args.port)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("gemini_bridge.relay_client.start_relay_tunnel", side_effect=RuntimeError("relay down")),
+            patch.object(bridge_cli, "run", side_effect=run),
+            patch.object(desktop_ui, "RETRY_DELAY", 5),
+        ):
+            ctrl = desktop_ui.ServiceController(Path(tmp))
+            try:
+                ctrl.start({
+                    "mode": "tunnel",
+                    "port": 47645,
+                    "tunnelProvider": "relay",
+                    "relayUrl": "https://relay.example.com",
+                    "relayToken": "gbr_test_token",
+                })
+                for _ in range(200):
+                    w = ctrl.status()["tunnelWarning"]
+                    if "Retrying" in w or "重试" in w:
+                        break
+                    time.sleep(0.02)
+                st = ctrl.status()
+                self.assertFalse(st["suggestTailscale"])
+                self.assertNotIn("Cloudflare", st["tunnelWarning"])
+                self.assertTrue("Relay" in st["tunnelWarning"] or "固定中转" in st["tunnelWarning"], st["tunnelWarning"])
+            finally:
+                ctrl.stop()
+
     def test_restart_rebuilds_tunnel_when_health_warning_is_set(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctrl = desktop_ui.ServiceController(Path(tmp), {"tunnelProvider": "cloudflare", "noPlugins": True})
