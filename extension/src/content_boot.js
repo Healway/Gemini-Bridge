@@ -46,6 +46,7 @@
   const REPLACE_NATIVE_STEPS_KEY = "gemini_bridge_replace_native_steps_v1";
   const CONNECTION_ID_KEY = "gemini_bridge_preferred_connection_id";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
+  const CONNECTOR_NAME_MAP_KEY = "gemini_bridge_connector_name_by_origin_v1";
   const DISMISSED_UPDATE_KEY = "gemini_bridge_dismissed_update_v1";
 
   function storageGetRaw(key, fallback) {
@@ -184,6 +185,12 @@
     getConnectorName: () => storageGetRaw(CONNECTOR_NAME_KEY, "").then((v) => String(v ?? "").trim()),
     setConnectorName: (value) => storageSetRaw(CONNECTOR_NAME_KEY, String(value ?? "").trim()),
     onConnectorNameChange: (listener) => storageOnChangeRaw(CONNECTOR_NAME_KEY, (v) => listener(String(v ?? "").trim())),
+    getConnectorNameMap: () =>
+      storageGetRaw(CONNECTOR_NAME_MAP_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})),
+    setConnectorNameMap: (value) =>
+      storageSetRaw(CONNECTOR_NAME_MAP_KEY, value && typeof value === "object" && !Array.isArray(value) ? value : {}),
+    onConnectorNameMapChange: (listener) =>
+      storageOnChangeRaw(CONNECTOR_NAME_MAP_KEY, (v) => listener(v && typeof v === "object" && !Array.isArray(v) ? v : {})),
   };
 
   try {

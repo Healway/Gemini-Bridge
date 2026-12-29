@@ -7050,6 +7050,96 @@ function makeDoc(...cards) {
   assert.ok(drawerJs.includes("getBoundingClientRect().height") && drawerJs.includes("height !== lastFitHeight"));
 }
 
+// 按后端 origin 独立保存并自动切换 Gemini 连接名称（多环境互不串用，且兼容旧版全局键）
+{
+  const scene = makeGeminiMentionScene(
+    ["Gmail, Email", "Gemini Env A", "Gemini Env B", "查看所有关联应用"],
+    ""
+  );
+  let activeOrigin = "https://env-a.example.com";
+  let legacyName = "Gemini Legacy";
+  let savedMap = {};
+  const transport = {
+    mode: "extension",
+    defaultConnectorName: "Gemini Bridge",
+    getConnectorName: async () => legacyName,
+    setConnectorName: async (v) => {
+      legacyName = v;
+    },
+    getConnectorNameMap: async () => ({ ...savedMap }),
+    setConnectorNameMap: async (nextMap) => {
+      savedMap = { ...nextMap };
+    },
+    getDashboard: async () => ({
+      service: { state: "ready", version: "0.3.0", port: 47645, origin: activeOrigin },
+      enforcement: "active",
+      capabilities: { workspaceAdd: true },
+      projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+      connections: [{ id: "conn-1", label: "Gemini · demo" }],
+      policies: [
+        {
+          projectId: "demo-app",
+          connectionId: "conn-1",
+          revision: 1,
+          policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+        },
+      ],
+      plugins: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    }),
+    listApprovals: async () => ({ items: [] }),
+    listActivity: async () => ({ items: [], nextCursor: null }),
+  };
+
+  const ov = mountGeminiBridgeOverlay({ transport, shadowMode: "open" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1) 当 map 为空时，平滑继承旧版全局连接名称
+  const firstRes = await ov.activateConnector();
+  assert.equal(firstRes.status, "needs_choice", "旧全局名不在菜单中时应弹出候选卡而非静默失败");
+  const top = scene.doc.querySelector('[data-gemini-bridge-host="top"]');
+  const pickerA = top._shadow.querySelector('[data-card="connector-picker"]');
+  assert.ok(pickerA, "应弹出连接候选卡");
+  const btnA = pickerA.querySelector('[data-connector-choice="Gemini Env A"]');
+  assert.ok(btnA);
+  scene.closeMenu();
+  btnA.click();
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(savedMap["https://env-a.example.com"], "Gemini Env A", "应按当前 origin 保存 env-a 的连接名称");
+  assert.equal(scene.editor.value, "\ufeffGemini Env A\ufeff ");
+
+  // 2) 切换到 env-b（尚未配置）时，不应串用 env-a 或旧全局名，且选择后独立保存
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "https://env-b.example.com/";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const resB = await ov.activateConnector();
+  assert.equal(resB.status, "needs_choice", "切到未配置的新 origin 时应回退默认并弹出候选卡");
+  const pickerB = top._shadow.querySelector('[data-card="connector-picker"]');
+  const btnB = pickerB?.querySelector('[data-connector-choice="Gemini Env B"]');
+  assert.ok(btnB);
+  scene.closeMenu();
+  btnB.click();
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(savedMap["https://env-b.example.com"], "Gemini Env B", "应按规范化 origin 保存 env-b 的连接名称");
+  assert.equal(savedMap["https://env-a.example.com"], "Gemini Env A", "保存 env-b 时不得覆盖 env-a 的连接名称");
+
+  // 3) 切回 env-a 时，应自动恢复为 Gemini Env A 并直接激活
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "https://env-a.example.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const resBackA = await ov.activateConnector();
+  assert.equal(resBackA.status, "activated", "切回 env-a 后应直接按已保存名称激活");
+  assert.equal(scene.editor.value, "\ufeffGemini Env A\ufeff ");
+
+  ov.destroy();
+}
+
 await import("./test_notifications.mjs");
 
 console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + bg_completion_notify + drive_roots_switch + progress_updates + browser_connection_settings + issue76_issue70_regressions)");

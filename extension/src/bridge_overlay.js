@@ -5846,6 +5846,55 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   const defaultConnectorName = normalizeConnectorName(transport.defaultConnectorName || "Gemini Bridge") || "Gemini Bridge";
+  const CONNECTOR_NAME_MAP_STORAGE_KEY = "gemini_bridge_connector_name_by_origin_v1";
+  const supportsOriginConnectorMap =
+    typeof transport.getConnectorNameMap === "function" ||
+    typeof transport.setConnectorNameMap === "function" ||
+    transport.mode !== "extension";
+  let connectorNameByOrigin = {};
+  let legacyConnectorName = "";
+  let lastConnectorOriginKey = "";
+
+  function normalizeOriginKey(origin) {
+    const raw = String(origin || "").trim();
+    if (!raw) return "";
+    try {
+      return new URL(raw).origin.toLowerCase();
+    } catch {
+      return raw.replace(/\/+$/, "").toLowerCase();
+    }
+  }
+
+  function currentOriginKey() {
+    return normalizeOriginKey(state.dashboard?.service?.origin || "");
+  }
+
+  function sanitizeConnectorNameMap(rawMap) {
+    const out = {};
+    if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+    for (const [k, v] of Object.entries(rawMap)) {
+      const originKey = normalizeOriginKey(k);
+      const cleaned = normalizeConnectorName(v);
+      if (originKey && cleaned && !isNonConnectorMenuText(cleaned)) {
+        out[originKey] = cleaned;
+      }
+    }
+    return out;
+  }
+
+  function resolveConnectorNameForOrigin(originKey) {
+    const key = normalizeOriginKey(originKey);
+    if (key && supportsOriginConnectorMap) {
+      const mapped = normalizeConnectorName(connectorNameByOrigin[key] || "");
+      if (mapped && !isNonConnectorMenuText(mapped)) return mapped;
+      // 仅当从未保存过任何按 origin 分键的配置时，平滑兼容继承旧版全局连接名称；
+      // 一旦存在其他 origin 的配置，不再跨后端串用旧全局名称，避免多环境切换时误匹配。
+      if (Object.keys(connectorNameByOrigin).length === 0) return legacyConnectorName;
+      return "";
+    }
+    return legacyConnectorName;
+  }
+
   state.connectorNameDraft = defaultConnectorName;
 
   function effectiveConnectorName() {
@@ -5854,23 +5903,73 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return defaultConnectorName;
   }
 
+  function syncConnectorNameForOrigin(forceDraft = false) {
+    const originKey = currentOriginKey();
+    const originChanged = Boolean(originKey && originKey !== lastConnectorOriginKey);
+    if (originKey) lastConnectorOriginKey = originKey;
+    const previousEffective = effectiveConnectorName();
+    const resolved = resolveConnectorNameForOrigin(originKey);
+    const changed = resolved !== state.connectorName;
+    state.connectorName = resolved;
+    if (forceDraft || originChanged || !state.connectorNameDraft || state.connectorNameDraft === previousEffective) {
+      state.connectorNameDraft = resolved || defaultConnectorName;
+    }
+    const nextEffective = effectiveConnectorName();
+    if (changed || originChanged || nextEffective !== previousEffective) {
+      if (!desktop) scanWebConsent();
+      renderTop();
+      renderBottom();
+    }
+  }
+
   function setConnectorName(nextName) {
     const previousName = effectiveConnectorName();
     const raw = normalizeConnectorName(nextName);
     const cleaned = isNonConnectorMenuText(raw) ? "" : raw;
+    const originKey = currentOriginKey();
     state.connectorName = cleaned;
     state.connectorNameDraft = cleaned || defaultConnectorName;
-    if (typeof transport.setConnectorName === "function") {
-      Promise.resolve(transport.setConnectorName(cleaned)).catch(() => {});
-    } else if (transport.mode !== "extension") {
-      try {
-        localStorage.setItem("gemini_bridge_connector_name", cleaned);
-      } catch {}
+    if (originKey && supportsOriginConnectorMap) {
+      const nextMap = { ...connectorNameByOrigin };
+      if (cleaned) nextMap[originKey] = cleaned;
+      else delete nextMap[originKey];
+      connectorNameByOrigin = nextMap;
+      if (typeof transport.setConnectorNameMap === "function") {
+        Promise.resolve(transport.setConnectorNameMap(nextMap)).catch(() => {});
+      } else if (transport.mode !== "extension") {
+        try {
+          localStorage.setItem(CONNECTOR_NAME_MAP_STORAGE_KEY, JSON.stringify(nextMap));
+        } catch {}
+      }
+    } else {
+      legacyConnectorName = cleaned;
+      if (typeof transport.setConnectorName === "function") {
+        Promise.resolve(transport.setConnectorName(cleaned)).catch(() => {});
+      } else if (transport.mode !== "extension") {
+        try {
+          localStorage.setItem("gemini_bridge_connector_name", cleaned);
+        } catch {}
+      }
     }
     if (!desktop && effectiveConnectorName() !== previousName) scanWebConsent();
   }
 
+  const connectorStorageUnsubs = [];
   let unsubConnectorStorage = null;
+  if (typeof transport.getConnectorNameMap === "function") {
+    Promise.resolve(transport.getConnectorNameMap())
+      .then((savedMap) => {
+        if (destroyed) return;
+        connectorNameByOrigin = sanitizeConnectorNameMap(savedMap);
+        syncConnectorNameForOrigin(false);
+      })
+      .catch(() => {});
+  } else if (transport.mode !== "extension") {
+    try {
+      const rawMap = JSON.parse(localStorage.getItem(CONNECTOR_NAME_MAP_STORAGE_KEY) || "{}");
+      connectorNameByOrigin = sanitizeConnectorNameMap(rawMap);
+    } catch {}
+  }
   if (typeof transport.getConnectorName === "function") {
     Promise.resolve(transport.getConnectorName())
       .then((saved) => {
@@ -5880,33 +5979,44 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         if (raw && !cleaned && typeof transport.setConnectorName === "function") {
           Promise.resolve(transport.setConnectorName("")).catch(() => {});
         }
-        if (cleaned !== state.connectorName) {
-          state.connectorName = cleaned;
-          state.connectorNameDraft = cleaned || defaultConnectorName;
-          scanWebConsent();
-          renderTop();
-          renderBottom();
-        }
+        legacyConnectorName = cleaned;
+        syncConnectorNameForOrigin(false);
       })
       .catch(() => {});
   } else if (transport.mode !== "extension") {
     try {
       const saved = normalizeConnectorName(localStorage.getItem("gemini_bridge_connector_name") || "");
-      state.connectorName = saved;
-      state.connectorNameDraft = saved || defaultConnectorName;
+      legacyConnectorName = saved;
+      syncConnectorNameForOrigin(true);
     } catch {}
   }
+  if (typeof transport.onConnectorNameMapChange === "function") {
+    connectorStorageUnsubs.push(
+      transport.onConnectorNameMapChange((nextMap) => {
+        if (destroyed) return;
+        connectorNameByOrigin = sanitizeConnectorNameMap(nextMap);
+        syncConnectorNameForOrigin(true);
+      })
+    );
+  }
   if (typeof transport.onConnectorNameChange === "function") {
-    unsubConnectorStorage = transport.onConnectorNameChange((nextVal) => {
-      if (destroyed) return;
-      const cleaned = normalizeConnectorName(nextVal);
-      if (cleaned === state.connectorName) return;
-      state.connectorName = cleaned;
-      state.connectorNameDraft = cleaned || defaultConnectorName;
-      scanWebConsent();
-      renderTop();
-      renderBottom();
-    });
+    connectorStorageUnsubs.push(
+      transport.onConnectorNameChange((nextVal) => {
+        if (destroyed) return;
+        const cleaned = normalizeConnectorName(nextVal);
+        legacyConnectorName = isNonConnectorMenuText(cleaned) ? "" : cleaned;
+        syncConnectorNameForOrigin(false);
+      })
+    );
+  }
+  if (connectorStorageUnsubs.length) {
+    unsubConnectorStorage = () => {
+      for (const unsub of connectorStorageUnsubs) {
+        try {
+          unsub?.();
+        } catch {}
+      }
+    };
   }
 
   if (toolbarOnly && !unsubConnectorStorage) {
@@ -5919,8 +6029,22 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         renderBottom();
         return;
       }
+      if (e.key === CONNECTOR_NAME_MAP_STORAGE_KEY) {
+        try {
+          connectorNameByOrigin = sanitizeConnectorNameMap(JSON.parse(e.newValue || "{}"));
+        } catch {
+          connectorNameByOrigin = {};
+        }
+        syncConnectorNameForOrigin(true);
+        state.connectorDraftActive = false;
+        connectorVersion++;
+        renderBottom();
+        readDesktopConnector();
+        return;
+      }
       if (e.key !== "gemini_bridge_connector_name") return;
-      state.connectorName = normalizeConnectorName(e.newValue || "");
+      legacyConnectorName = normalizeConnectorName(e.newValue || "");
+      syncConnectorNameForOrigin(true);
       state.connectorDraftActive = false;
       connectorVersion++;
       renderBottom();
@@ -14299,6 +14423,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         if (destroyed || seq !== refreshSeq) return;
       } while (chatPath !== (location.pathname || "/") || projectWriteVersion !== state.sessionProjectWriteVersion);
       state.dashboard = dash;
+      syncConnectorNameForOrigin(false);
       if (toolbarOnly && dash.service?.state === "ready" && dash.connections?.length) readDesktopConnector();
       // 等待审批、活动列表时工具栏可能已可点击；先同步连接，避免激活途中从空 ID 切到默认连接。
       syncPolicySelection(resetDraft);
