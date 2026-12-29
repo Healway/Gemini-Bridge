@@ -174,6 +174,7 @@ class DesktopDrawerTest(unittest.TestCase):
         fake_con.SWP_NOACTIVATE = 16
 
         host = DrawerHost(Mock())
+        host.taskbar = Mock()
         host.hwnd = 10
         host.owner = "taskbar"
         host._on_ui = lambda fn: fn()
@@ -226,6 +227,7 @@ class DesktopDrawerTest(unittest.TestCase):
         fake_con.SWP_NOACTIVATE = 16
 
         host = DrawerHost(Mock())
+        host.taskbar = Mock()
         host.hwnd = 10
         host.owner = "taskbar"
         host.anchor = (1600, 1000, 1700, 1040)
