@@ -34,8 +34,11 @@ def _pm_v2_dpi():
     finally:
         if setter is not None and prev:
             try:
-                setter(prev if isinstance(prev, ctypes.c_void_p) else ctypes.c_void_p(prev))
-            except (AttributeError, OSError):
+                if isinstance(prev, ctypes.c_void_p):
+                    setter(prev)
+                elif isinstance(prev, int):
+                    setter(ctypes.c_void_p(prev))
+            except (AttributeError, OSError, TypeError):
                 pass
 
 
