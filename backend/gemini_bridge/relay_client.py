@@ -119,6 +119,7 @@ class RelayTunnelHandle:
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{self.local_port}",
             timeout=httpx.Timeout(120.0, connect=10.0),
+            trust_env=False,
         ) as http_client:
             async with ws_connect(
                 self.relay_url,
