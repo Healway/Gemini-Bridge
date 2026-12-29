@@ -306,7 +306,7 @@ def log_startup_failure(directory: Path, exc: BaseException) -> None:
 RETRY_DELAY = 2
 
 
-def _health_ready(base, *, local=False):
+def _health_ready(base, *, local=False, stop_event=None):
     # Never send the private MCP path, owner nonce or a real tool request.
     import httpx
 
@@ -329,6 +329,8 @@ def _health_ready(base, *, local=False):
         return _probe(False)
     if _probe(True):
         return True
+    if stop_event is not None and stop_event.is_set():
+        return False
     # System proxies can stall or drop Cloudflare probes even when the tunnel is healthy;
     # re-verify once via a direct connection before counting a failure.
     return _probe(False)
@@ -338,10 +340,12 @@ def _monitor_tunnel(done, origin, port, report, *, initial_delay=5, max_failures
     failures = 0
     delay = initial_delay
     while not done.wait(delay):
-        if _health_ready(origin):
+        if _health_ready(origin, stop_event=done):
             failures = 0
             delay = 30
         else:
+            if done.is_set():
+                return
             # A busy local server cannot be fixed by rotating its public URL.
             failures = failures + 1 if _health_ready(f"http://127.0.0.1:{port}", local=True) else 0
             delay = 15
@@ -644,7 +648,7 @@ class ServiceController:
                 warn(message)
 
         def suggest_alternative():
-            if not tailscale and not self._suggest_tailscale:
+            if not tailscale and not relay and not self._suggest_tailscale:
                 self._suggest_tailscale = True
                 if console:
                     print("You can also use gemini-bridge tunnel --tunnel-provider tailscale", flush=True)
@@ -672,8 +676,12 @@ class ServiceController:
                 if stop.wait(max(0, retry_at - time.time())):
                     return
                 self._retry_until = 0
-                self._health_warning = t("desktop.tailscale_starting" if tailscale else "desktop.tunnel_reconnecting",
-                                         directory=self.directory)
+                reconnecting_key = (
+                    "desktop.tailscale_starting" if tailscale
+                    else "desktop.relay_reconnecting" if relay
+                    else "desktop.tunnel_reconnecting"
+                )
+                self._health_warning = t(reconnecting_key, directory=self.directory)
                 try:
                     if relay:
                         if not relay_token:
@@ -686,15 +694,18 @@ class ServiceController:
 
                         url, proc = start_funnel(key[0], stop, self.directory, tailscale_status)
                     elif token:
-                        url, proc = cli.start_named_tunnel_process(token, fixed, key[0], directory=self.directory)
+                        url, proc = cli.start_named_tunnel_process(
+                            token, fixed, key[0], stop_event=stop, directory=self.directory)
                     else:
                         url, proc = cli.start_quick_tunnel_process(
                             key[0], stop_event=stop, directory=self.directory, provider=args.tunnel_provider)
+                except InterruptedError:
+                    return
                 except (cli.QuickTunnelUnavailable, OSError, RuntimeError) as exc:
                     if isinstance(exc, cli.QuickTunnelLimited):
                         cooldown.limited(exc.retry_after)
                     else:
-                        backoff("tailscale" if tailscale else "unavailable")
+                        backoff("tailscale" if tailscale else "relay" if relay else "unavailable")
                     continue
                 except ValueError as exc:
                     suggest_alternative()
@@ -716,6 +727,7 @@ class ServiceController:
             done, failed = threading.Event(), threading.Event()
 
             failure_threshold = 5 if token else 3
+            warning_threshold = 2
 
             def report(failures):
                 nonlocal delay
@@ -723,7 +735,8 @@ class ServiceController:
                     if done.is_set() or stop.is_set() or (not console and self._service is not service):
                         return
                     if failures:
-                        self._health_warning = t("desktop.tunnel_unreachable", directory=self.directory)
+                        if failures >= warning_threshold:
+                            self._health_warning = t("desktop.tunnel_unreachable", directory=self.directory)
                         if failures >= failure_threshold:
                             failed.set()
                         return
