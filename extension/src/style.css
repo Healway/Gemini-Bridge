@@ -208,8 +208,10 @@ html[data-drawer="toolbar"], html[data-drawer="toolbar"] body {
   height: 100%;
   margin: 0;
 }
+html[data-drawer="island"],
 html[data-drawer="island"] body,
-html[data-drawer="review"] body { overflow-x: clip; }
+html[data-drawer="review"],
+html[data-drawer="review"] body { overflow: hidden; }
 html[data-drawer] .shell,
 html:not([data-drawer="service"]) .service-card,
 html:not([data-drawer="name"]) .naming-card,

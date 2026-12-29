@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from . import __version__
@@ -65,7 +66,7 @@ def registered_tasks(path):
 
 def edit_projects(directory, args):
     from .files import build_path_guard
-    from .workspace_admin import registered_workspace, revoke_workspace_access, workspace_name, workspace_root
+    from .workspace_admin import NAME as WORKSPACE_NAME, registered_workspace, revoke_workspace_access, workspace_name, workspace_root
 
     registry = config(directory)
     projects = registry["projects"]
@@ -75,8 +76,8 @@ def edit_projects(directory, args):
             from .platform_files import validate_windows_path
             validate_windows_path(args.path)
         root = workspace_root(str(args.path.expanduser().absolute()), guard, protected, directory=directory)
-        name = args.name or workspace_name(root) or "project"
-        if not NAME.fullmatch(name):
+        name = unicodedata.normalize("NFC", args.name) if args.name else (workspace_name(root)[:64] or "project")
+        if not WORKSPACE_NAME.fullmatch(name):
             raise ValueError(t("workspace.id_format", directory=directory))
         if name in projects and not args.replace:
             raise ValueError(t("desktop.workspace_already_registered", directory=directory, name=name))

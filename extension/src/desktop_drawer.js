@@ -562,20 +562,26 @@ export function mountDrawer(service) {
     }
     fit();
   }
+  let lastFitHeight = 0;
   function fit() {
     if (!window.pywebview?.api) return;
     const mode = root.dataset.drawer;
-    const navH = nav.hidden ? 0 : nav.offsetHeight;
-    const contentH = mode === "name" ? naming.offsetHeight
-      : mode === "service" ? service.section.offsetHeight
-      : mode === "prefs" ? prefs.offsetHeight
-      : document.querySelector('[data-gemini-bridge-host="top"]')?.offsetHeight || 0;
+    const navH = nav.hidden ? 0 : Math.ceil(nav.getBoundingClientRect().height);
+    const contentEl = mode === "name" ? naming
+      : mode === "service" ? service.section
+      : mode === "prefs" ? prefs
+      : document.querySelector('[data-gemini-bridge-host="top"]');
+    const contentH = contentEl ? Math.ceil(contentEl.getBoundingClientRect().height) : 0;
     const height = navH + contentH;
-    if (height) window.pywebview.api.fit_drawer(height);
+    if (height && height !== lastFitHeight) {
+      lastFitHeight = height;
+      window.pywebview.api.fit_drawer(height);
+    }
   }
   const size = new ResizeObserver(fit);
   function suspend() {
     generation++;
+    lastFitHeight = 0;
     closeAnyDropdown();
     clearInterval(timer);
     size.disconnect();
@@ -584,6 +590,7 @@ export function mountDrawer(service) {
   }
   function open(tab) {
     window.__bridgeTab = tab;
+    lastFitHeight = 0;
     closeAnyDropdown();
     const approval = tab.startsWith("approval:");
     const isName = /^(name|session):/.test(tab);
