@@ -7050,15 +7050,17 @@ function makeDoc(...cards) {
   assert.ok(drawerJs.includes("getBoundingClientRect().height") && drawerJs.includes("height !== lastFitHeight"));
 }
 
-// 按后端 origin 独立保存并自动切换 Gemini 连接名称（多环境互不串用，且兼容旧版全局键）
+// 按后端 origin 独立保存并自动切换 Gemini 连接名称（多环境互不串用、瞬态域名归并限容、清理旧全局键、离线防闪跳与写版本防竞态）
 {
   const scene = makeGeminiMentionScene(
-    ["Gmail, Email", "Gemini Env A", "Gemini Env B", "查看所有关联应用"],
+    ["Gmail, Email", "Gemini Env A", "Gemini Env B", "Quick Tunnel MCP", "查看所有关联应用"],
     ""
   );
   let activeOrigin = "https://env-a.example.com";
   let legacyName = "Gemini Legacy";
   let savedMap = {};
+  let onMapChangeCb = null;
+  let resolveSlowMapLoad = null;
   const transport = {
     mode: "extension",
     defaultConnectorName: "Gemini Bridge",
@@ -7066,12 +7068,21 @@ function makeDoc(...cards) {
     setConnectorName: async (v) => {
       legacyName = v;
     },
-    getConnectorNameMap: async () => ({ ...savedMap }),
+    getConnectorNameMap: () =>
+      new Promise((resolve) => {
+        resolveSlowMapLoad = resolve;
+      }),
     setConnectorNameMap: async (nextMap) => {
       savedMap = { ...nextMap };
     },
+    onConnectorNameMapChange: (cb) => {
+      onMapChangeCb = cb;
+      return () => {
+        onMapChangeCb = null;
+      };
+    },
     getDashboard: async () => ({
-      service: { state: "ready", version: "0.3.0", port: 47645, origin: activeOrigin },
+      service: { state: activeOrigin ? "ready" : "offline", version: "0.3.0", port: 47645, origin: activeOrigin },
       enforcement: "active",
       capabilities: { workspaceAdd: true },
       projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
@@ -7096,7 +7107,7 @@ function makeDoc(...cards) {
   const ov = mountGeminiBridgeOverlay({ transport, shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 40));
 
-  // 1) 当 map 为空时，平滑继承旧版全局连接名称
+  // 1) 当 map 为空时，平滑继承旧版全局连接名称；且在初始 map 异步返回前保存的新值不得被旧加载结果覆盖
   const firstRes = await ov.activateConnector();
   assert.equal(firstRes.status, "needs_choice", "旧全局名不在菜单中时应弹出候选卡而非静默失败");
   const top = scene.doc.querySelector('[data-gemini-bridge-host="top"]');
@@ -7110,7 +7121,25 @@ function makeDoc(...cards) {
   assert.equal(savedMap["https://env-a.example.com"], "Gemini Env A", "应按当前 origin 保存 env-a 的连接名称");
   assert.equal(scene.editor.value, "\ufeffGemini Env A\ufeff ");
 
-  // 2) 切换到 env-b（尚未配置）时，不应串用 env-a 或旧全局名，且选择后独立保存
+  // 模拟慢速初始 getConnectorNameMap 此时才返回旧数据 -> 写版本保护应忽略陈旧响应
+  resolveSlowMapLoad?.({ "https://env-a.example.com": "Stale Name" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(savedMap["https://env-a.example.com"], "Gemini Env A", "陈旧的异步加载不得覆盖刚保存的连接名");
+
+  // 2) 短暂离线 origin === "" 时保持上次 origin 的连接名，不闪跳回旧全局名
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  activeOrigin = "https://env-a.example.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const resAfterOffline = await ov.activateConnector();
+  assert.equal(resAfterOffline.status, "activated", "短暂离线恢复后应保持 env-a 的连接名");
+  assert.equal(scene.editor.value, "\ufeffGemini Env A\ufeff ");
+
+  // 3) 切换到 env-b（尚未配置）时，不应串用 env-a 或旧全局名；且若其他标签页修改 env-b 时不冲掉用户未保存草稿
   ov.deactivateConnector();
   scene.editor.value = "";
   activeOrigin = "https://env-b.example.com/";
@@ -7127,7 +7156,7 @@ function makeDoc(...cards) {
   assert.equal(savedMap["https://env-b.example.com"], "Gemini Env B", "应按规范化 origin 保存 env-b 的连接名称");
   assert.equal(savedMap["https://env-a.example.com"], "Gemini Env A", "保存 env-b 时不得覆盖 env-a 的连接名称");
 
-  // 3) 切回 env-a 时，应自动恢复为 Gemini Env A 并直接激活
+  // 4) 切回 env-a 时，应自动恢复为 Gemini Env A 并直接激活
   ov.deactivateConnector();
   scene.editor.value = "";
   activeOrigin = "https://env-a.example.com";
@@ -7137,7 +7166,118 @@ function makeDoc(...cards) {
   assert.equal(resBackA.status, "activated", "切回 env-a 后应直接按已保存名称激活");
   assert.equal(scene.editor.value, "\ufeffGemini Env A\ufeff ");
 
+  // 5) Quick Tunnel (*.trycloudflare.com) 瞬态域名归并至共享桶，重启换域仍保留自定义名且不无限增长
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "https://alpha-111.trycloudflare.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const resQt1 = await ov.activateConnector();
+  assert.equal(resQt1.status, "needs_choice");
+  const pickerQt = top._shadow.querySelector('[data-card="connector-picker"]');
+  const btnQt = pickerQt?.querySelector('[data-connector-choice="Quick Tunnel MCP"]');
+  assert.ok(btnQt);
+  scene.closeMenu();
+  btnQt.click();
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(savedMap["https://*.trycloudflare.com"], "Quick Tunnel MCP", "trycloudflare.com 应归并写入共享桶");
+  assert.equal(savedMap["https://alpha-111.trycloudflare.com"], undefined, "不应为随机 trycloudflare 子域单独留键");
+
+  // 重启换新 trycloudflare 子域后自动命中共享桶
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "https://beta-999.trycloudflare.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const resQt2 = await ov.activateConnector();
+  assert.equal(resQt2.status, "activated", "Quick Tunnel 重启换域后应直接命中共享桶名称");
+  assert.equal(scene.editor.value, "\ufeffQuick Tunnel MCP\ufeff ");
+
+  // 6) 外部 map 变更超过上限（32 条）时自动限容裁剪，且不影响当前 origin 的自定义名
+  const oversized = {};
+  for (let i = 0; i < 40; i++) oversized[`https://host-${i}.example.com`] = `Host ${i}`;
+  oversized["https://*.trycloudflare.com"] = "Quick Tunnel MCP";
+  onMapChangeCb?.(oversized);
+  await new Promise((r) => setTimeout(r, 30));
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  const resAfterCap = await ov.activateConnector();
+  assert.equal(resAfterCap.status, "activated", "限容裁剪后当前活跃桶应保留");
+
+  // 7) 切到另一个 origin 时自动关闭已打开的 picker
+  ov.deactivateConnector();
+  scene.editor.value = "";
+  activeOrigin = "https://unseen-origin.example.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  await ov.activateConnector();
+  assert.ok(top._shadow.querySelector('[data-card="connector-picker"]'), "未配置 origin 应打开 picker");
+  activeOrigin = "https://beta-999.trycloudflare.com";
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(top._shadow.querySelector('[data-card="connector-picker"]'), null, "切换 origin 后应自动重置已打开的 picker");
+
   ov.destroy();
+
+  // 8) 老用户 map 为空时清空旧全局自定义名 -> 同步清理 legacyConnectorName，下次刷新不再“幽灵复活”
+  let legacyOnly = "Old Custom MCP";
+  let emptyMap = {};
+  const clearScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Bridge", "查看所有关联应用"], "");
+  const clearTransport = {
+    mode: "extension",
+    defaultConnectorName: "Gemini Bridge",
+    getConnectorName: async () => legacyOnly,
+    setConnectorName: async (v) => {
+      legacyOnly = v;
+    },
+    getConnectorNameMap: async () => ({ ...emptyMap }),
+    setConnectorNameMap: async (m) => {
+      emptyMap = { ...m };
+    },
+    getDashboard: async () => ({
+      service: { state: "ready", version: "0.3.0", port: 47645, origin: "https://single.example.com" },
+      enforcement: "active",
+      capabilities: { workspaceAdd: true },
+      projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+      connections: [{ id: "conn-1", label: "Gemini · demo" }],
+      policies: [
+        {
+          projectId: "demo-app",
+          connectionId: "conn-1",
+          revision: 1,
+          policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+        },
+      ],
+      plugins: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    }),
+    listApprovals: async () => ({ items: [] }),
+    listActivity: async () => ({ items: [], nextCursor: null }),
+  };
+  const clearOv = mountGeminiBridgeOverlay({ transport: clearTransport, shadowMode: "open" });
+  await new Promise((r) => setTimeout(r, 40));
+  // 触发 picker 并提交空字符串清空连接名
+  await clearOv.activateConnector();
+  const clearTop = clearScene.doc.querySelector('[data-gemini-bridge-host="top"]');
+  const clearInput = clearTop._shadow.querySelector('[data-field="connector-picker-name"]');
+  const clearConfirm = clearTop._shadow.querySelector('[data-action="confirm-connector-name"]');
+  assert.ok(clearInput && clearConfirm);
+  clearInput.value = "";
+  clearInput.dispatchEvent({ type: "input" });
+  clearScene.closeMenu();
+  clearConfirm.click();
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(legacyOnly, "", "清空名称时应同步清理旧全局键，避免幽灵复活");
+  clearOv.deactivateConnector();
+  clearScene.editor.value = "";
+  await clearOv.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  const afterClearRes = await clearOv.activateConnector();
+  assert.equal(afterClearRes.status, "activated", "刷新后应使用默认 Gemini Bridge 直接激活而非复活旧名");
+  assert.equal(clearScene.editor.value, "\ufeffGemini Bridge\ufeff ");
+  clearOv.destroy();
 }
 
 await import("./test_notifications.mjs");
