@@ -7050,6 +7050,258 @@ function makeDoc(...cards) {
   assert.ok(drawerJs.includes("getBoundingClientRect().height") && drawerJs.includes("height !== lastFitHeight"));
 }
 
+// Gemini DOM 兼容性与审计回归测试（高输入框 / 新版 side-nav / data-chat-scrollport / confirmation-action-card / transparent body 主题 / 跨标签 turn_progress 存储）
+{
+  // 1) [P0] 高输入框（>260px）：form 外框 757x340 内嵌 733x152 编辑器时，底栏不得停在 inner.bottom + 6 遮挡底部按钮行
+  const origInnerW = globalThis.window.innerWidth;
+  const origInnerH = globalThis.window.innerHeight;
+  const origGetCS = globalThis.getComputedStyle;
+  try {
+    globalThis.window.innerWidth = 1440;
+    globalThis.window.innerHeight = 900;
+    globalThis.location = { pathname: "/app/tall-composer-chat" };
+    const tallDoc = makeDoc();
+    globalThis.document = tallDoc;
+    const form = new MockElement("form");
+    form._rect = { left: 300, top: 480, width: 757, height: 340, right: 1057, bottom: 820 };
+    const editor = new MockElement("div", { contenteditable: "true", role: "textbox" });
+    editor._rect = { left: 312, top: 500, width: 733, height: 152, right: 1045, bottom: 652 };
+    form.append(editor);
+    tallDoc.body.children[0].append(form);
+    const tallOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.3.0", port: 47645 },
+          enforcement: "active",
+          projects: [],
+          connections: [],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const tallBottom = tallDoc.querySelector('[data-gemini-bridge-host="bottom"]');
+    assert.ok(tallBottom, "应挂载 bottomHost");
+    const mTop = String(tallBottom.style.transform || "").match(/translate3d\([^,]+,\s*(-?\d+(?:\.\d+)?)px/);
+    const dockedTop = mTop ? Number(mTop[1]) : NaN;
+    assert.ok(Number.isFinite(dockedTop), "bottomHost 应设置有效的 translate3d top");
+    assert.notEqual(Math.round(dockedTop), 658, "高输入框场景下 bottomHost 不得停在内层编辑器 bottom+6 遮挡发送按钮行");
+    assert.ok(dockedTop >= 820, `bottomHost 应停靠在 340px 高 form 外框底部之下，实际 top=${dockedTop}`);
+    tallOv.destroy();
+
+    // 2) [P1] estimateMainCenterX 支持新版 [data-test-id="side-nav"]
+    globalThis.sessionStorage?.removeItem?.("gemini_bridge_dock_handoff_v1");
+    globalThis.location = { pathname: "/app" };
+    const navDoc = makeDoc();
+    globalThis.document = navDoc;
+    const sideNav = new MockElement("div", { "data-test-id": "side-nav" });
+    sideNav._rect = { left: 0, top: 0, width: 280, height: 900, right: 280, bottom: 900 };
+    navDoc.body.append(sideNav);
+    const navOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.3.0", port: 47645 },
+          enforcement: "active",
+          projects: [],
+          connections: [],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const navBottom = navDoc.querySelector('[data-gemini-bridge-host="bottom"]');
+    const navMatch = String(navBottom?.style.transform || "").match(/translate3d\(\s*(-?\d+(?:\.\d+)?)px/);
+    const navW = parseFloat(navBottom?.style.width || "0");
+    const islandCenter = (navMatch ? Number(navMatch[1]) : 0) + navW / 2;
+    const expectedCenter = (280 + 1440) / 2;
+    assert.ok(
+      Math.abs(islandCenter - expectedCenter) <= 8,
+      `新版 side-nav 场景下灵动岛中心应接近 ${expectedCenter}，实际 ${islandCenter}`
+    );
+    navOv.destroy();
+
+    // 3) [P1] findChatScroller 优先匹配 [data-chat-scrollport]
+    globalThis.location = { pathname: "/app/scrollport-chat" };
+    const scDoc = makeDoc();
+    globalThis.document = scDoc;
+    const scForm = new MockElement("form");
+    scForm._rect = { left: 300, top: 760, width: 700, height: 60, right: 1000, bottom: 820 };
+    const scEditor = new MockElement("div", { contenteditable: "true", role: "textbox" });
+    scEditor._rect = { left: 312, top: 770, width: 676, height: 40, right: 988, bottom: 810 };
+    scForm.append(scEditor);
+    const scrollport = new MockElement("div", { "data-chat-scrollport": "" });
+    scrollport.clientHeight = 600;
+    scrollport.scrollHeight = 1400;
+    scrollport._rect = { left: 280, top: 60, width: 900, height: 680, right: 1180, bottom: 740 };
+    scDoc.body.children[0].append(scrollport, scForm);
+    const scOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.3.0", port: 47645 },
+          enforcement: "active",
+          projects: [],
+          connections: [],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+        }),
+        listApprovals: async () => ({
+          items: [
+            {
+              id: "apr-scrollport",
+              status: "pending",
+              projectId: "demo",
+              action: "write",
+              summary: "Update file",
+              expiresAt: new Date(Date.now() + 60000).toISOString(),
+            },
+          ],
+        }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const scTop = scDoc.querySelector('[data-gemini-bridge-host="top"]');
+    if (scTop) scTop._rect = { left: 300, top: 560, width: 700, height: 180, right: 1000, bottom: 740 };
+    scOv.rescanConsent();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(scrollport.getAttribute("data-gb-chat-scroller"), "1", "应优先选中 [data-chat-scrollport] 作为聊天滚动容器");
+    scOv.destroy();
+
+    // 4) [P2] consent_detector 精确命中新版 section[data-test-id="confirmation-action-card"]，且不越界隐藏外层 model-response
+    const cDoc = makeDoc();
+    globalThis.document = cDoc;
+    globalThis.location = { pathname: "/app/consent-card-v3" };
+    const modelResp = new MockElement("section", { "data-test-id": "model-response" });
+    const outerCopyBtn = new MockElement("button", {}, "复制");
+    const actionCard = new MockElement("section", { "data-test-id": "confirmation-action-card" });
+    const disclosure = new MockElement("div", { "data-test-id": "confirmation-body-disclosure" });
+    const disclosureBtn = new MockElement("button", {}, "允许执行 rm -rf /tmp/demo 吗？");
+    disclosure.append(disclosureBtn);
+    const btnRow = new MockElement("div", { "data-test-id": "confirmation-buttons-row" });
+    const denyBtn = new MockElement("button", {}, "不允许");
+    const onceBtn = new MockElement("button", {}, "允许一次");
+    const alwaysBtn = new MockElement("button", {}, "始终允许");
+    btnRow.append(denyBtn, onceBtn, alwaysBtn);
+    const disclaimer = new MockElement("div", { "data-test-id": "confirmation-inner-disclaimer" }, "选择允许 Gemini 在此应用上执行操作");
+    actionCard.append(disclosure, btnRow, disclaimer);
+    modelResp.append(actionCard, outerCopyBtn);
+    cDoc.body.children[0].append(modelResp);
+    const detectedCards = scanGeminiConsentCards(cDoc, null);
+    assert.equal(detectedCards.length, 1, "应识别 1 张新版 confirmation-action-card");
+    assert.equal(detectedCards[0].hideEl, actionCard, "hideEl 应精确命中 confirmation-action-card，不得越界隐藏外层 model-response");
+    assert.equal(detectedCards[0].buttons.denyEl, denyBtn);
+    assert.equal(detectedCards[0].buttons.onceEl, onceBtn);
+    assert.equal(detectedCards[0].buttons.persistentEl, alwaysBtn);
+    assert.equal(detectedCards[0].risky, true, "含高危命令的新版确认卡应标为 risky");
+
+    // 5) [P1] detectPageTheme 跳过 body 的 rgba(0, 0, 0, 0) 透明背景，读取 documentElement 浅色背景
+    const tDoc = makeDoc();
+    tDoc.documentElement = new MockElement("html");
+    globalThis.document = tDoc;
+    globalThis.location = { pathname: "/app" };
+    globalThis.getComputedStyle = (node) => {
+      if (node === tDoc.body) return { backgroundColor: "rgba(0, 0, 0, 0)", display: "block", visibility: "visible", opacity: "1", overflowY: "visible", position: "static", zIndex: "auto" };
+      if (node === tDoc.documentElement) return { backgroundColor: "rgb(255, 255, 255)", display: "block", visibility: "visible", opacity: "1", overflowY: "visible", position: "static", zIndex: "auto" };
+      return origGetCS(node);
+    };
+    const tOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.3.0", port: 47645 },
+          enforcement: "active",
+          projects: [],
+          connections: [],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      theme: "dark",
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const tRoot = tDoc.querySelector('[data-gemini-bridge-host="bottom"]')?. _shadow?.querySelector(".gb-root");
+    assert.equal(tRoot?.getAttribute("data-theme"), "light", "body 透明而 html 为白色背景时应识别为 light 主题");
+    tOv.destroy();
+
+    // 6) [P1] 跨标签 TurnProgressTracker.persistChatTurns 不应覆盖其他标签刚写入的会话记录
+    const { TurnProgressTracker } = await import("./src/turn_progress.js");
+    const sharedStore = new Map();
+    const sharedStorage = {
+      get: async (k) => (sharedStore.has(k) ? JSON.parse(JSON.stringify(sharedStore.get(k))) : null),
+      set: async (k, v) => {
+        sharedStore.set(k, JSON.parse(JSON.stringify(v)));
+      },
+    };
+    const trA = new TurnProgressTracker({ finishDebounceMs: 0, storage: sharedStorage });
+    const trB = new TurnProgressTracker({ finishDebounceMs: 0, storage: sharedStorage });
+    const baseTs = Date.parse("2026-12-30T10:00:00.000Z");
+    await trA.ensureHydrated("/app/chat-a");
+    await trB.ensureHydrated("/app/chat-b");
+
+    const mkResp = (id) => ({ getAttribute: (k) => (k === "data-turn-id" ? id : null) });
+    const mkUser = (t) => ({ textContent: t });
+
+    trB.sync({
+      curPath: "/app/chat-b",
+      responses: [mkResp("rb1")],
+      userTurns: [mkUser("b")],
+      generating: true,
+      progressUpdates: [{ id: "pb1", sessionPath: "/app/chat-b", summary: "b step", stage: "explore", createdAt: new Date(baseTs + 1000).toISOString() }],
+      activeCalls: [],
+      activities: [],
+      ownerNotes: [],
+      now: baseTs,
+    });
+    trB.sync({ curPath: "/app/chat-b", responses: [mkResp("rb1")], userTurns: [mkUser("b")], generating: false, progressUpdates: [], activeCalls: [], activities: [], ownerNotes: [], now: baseTs + 3000 });
+    await trB.persistChatTurns("/app/chat-b");
+
+    trA.sync({
+      curPath: "/app/chat-a",
+      responses: [mkResp("ra1")],
+      userTurns: [mkUser("a")],
+      generating: true,
+      progressUpdates: [{ id: "pa1", sessionPath: "/app/chat-a", summary: "a step", stage: "explore", createdAt: new Date(baseTs + 4000).toISOString() }],
+      activeCalls: [],
+      activities: [],
+      ownerNotes: [],
+      now: baseTs + 3500,
+    });
+    trA.sync({ curPath: "/app/chat-a", responses: [mkResp("ra1")], userTurns: [mkUser("a")], generating: false, progressUpdates: [], activeCalls: [], activities: [], ownerNotes: [], now: baseTs + 6000 });
+    await trA.persistChatTurns("/app/chat-a");
+
+    const savedBoth = sharedStore.get("gemini_bridge_turn_progress_v1");
+    assert.ok(savedBoth?.chats?.["/app/chat-a"], "chat-a 应已持久化");
+    assert.ok(savedBoth?.chats?.["/app/chat-b"], "chat-b 不得被另一标签的 stale storeCache 覆盖");
+  } finally {
+    globalThis.window.innerWidth = origInnerW;
+    globalThis.window.innerHeight = origInnerH;
+    globalThis.getComputedStyle = origGetCS;
+  }
+}
+
 await import("./test_notifications.mjs");
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + bg_completion_notify + drive_roots_switch + progress_updates + browser_connection_settings + issue76_issue70_regressions)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + bg_completion_notify + drive_roots_switch + progress_updates + browser_connection_settings + issue76_issue70_regressions + gemini_dom_compat_audit)");

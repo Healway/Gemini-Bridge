@@ -75,7 +75,10 @@
     }
     return new Promise((resolve) => {
       try {
-        area.set(payload, () => resolve());
+        area.set(payload, () => {
+          void globalThis.chrome?.runtime?.lastError;
+          resolve();
+        });
       } catch {
         resolve();
       }
@@ -157,7 +160,7 @@
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
     notifyCompletion: ({ title, message }) => sendOp("notify.completion", { title, message }),
     completionNotificationsEnabled: completionNotificationsEnabled === true,
-    setCompletionNotifications: (enabled) => ext.storage.local.set({ [NOTIFY_KEY]: enabled }),
+    setCompletionNotifications: (enabled) => storageSetRaw(NOTIFY_KEY, Boolean(enabled)),
     onCompletionNotificationsChange: (listener) => storageOnChangeRaw(NOTIFY_KEY, listener),
     getDismissedUpdateVersion: () => storageGetRaw(DISMISSED_UPDATE_KEY, "").then((v) => String(v ?? "").trim()),
     setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),
@@ -192,6 +195,7 @@
       : import(chrome.runtime.getURL("bridge_overlay.js")));
     mod.mountGeminiBridgeOverlay({ transport });
   } catch (err) {
+    globalThis.__GEMINI_BRIDGE_OVERLAY_BOOTED__ = false;
     console.error("[Gemini Bridge] 挂载页内控制台失败：", err);
   }
 })();

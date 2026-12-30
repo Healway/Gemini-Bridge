@@ -67,7 +67,7 @@ const FORBIDDEN_HIDE_TAGS = new Set([
 ]);
 
 const DIRECT_CARD_SELECTOR =
-  "remy-confirmation-card-v2, remy-confirmation-card, section.gem-banner-container, .gem-banner-container, gem-banner, [data-preview-consent-card]";
+  'remy-confirmation-card-v2, remy-confirmation-card, section[data-test-id="confirmation-action-card"], [data-test-id="confirmation-action-card"], [data-testid="confirmation-action-card"], section.gem-banner-container, .gem-banner-container, gem-banner, [data-preview-consent-card]';
 const GEM_BANNER_TITLE_SELECTOR = '[data-test-id="gem-banner-title-slot"]';
 const GEM_BANNER_DESC_SELECTOR = '[data-test-id="gem-banner-description-slot"]';
 const DETAIL_TOGGLE_WORDS_RE =
