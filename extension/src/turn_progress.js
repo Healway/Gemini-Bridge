@@ -438,7 +438,10 @@ export function createTurnProgressStorage(customStorage = null) {
         if (globalThis.chrome?.storage?.local?.set) {
           await new Promise((resolve) => {
             try {
-              globalThis.chrome.storage.local.set({ [key]: value }, () => resolve());
+              globalThis.chrome.storage.local.set({ [key]: value }, () => {
+                void globalThis.chrome?.runtime?.lastError;
+                resolve();
+              });
             } catch {
               resolve();
             }
@@ -613,7 +616,8 @@ export class TurnProgressTracker {
       .filter(Boolean);
     if (finished.length === 0) return;
     try {
-      const existing = this.storeCache || (await this.storage.get(TURN_PROGRESS_STORAGE_KEY)) || { version: 1, chats: {} };
+      const fresh = await this.storage.get(TURN_PROGRESS_STORAGE_KEY);
+      const existing = fresh || this.storeCache || { version: 1, chats: {} };
       const nextRaw = {
         version: 1,
         chats: {

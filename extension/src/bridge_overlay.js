@@ -3740,7 +3740,7 @@ function findComposerPill(rootDoc) {
   const prompt = findPromptEditor(rootDoc);
   // 优先直接命中 Gemini 输入胶囊主体；会话页若短暂并存多个视图（如首页退出中+缓存旧会话进入），优先选最靠底部的可见输入框
   const preferLowest = !/^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(location.pathname || "/");
-  const maxW = Math.min(window.innerWidth * 0.94, 1000);
+  const maxW = Math.min(window.innerWidth * 0.94, 1280);
   for (const sel of ["input-area-v2", ".text-input-field"]) {
     let best = null;
     let bestBottom = -Infinity;
@@ -3759,6 +3759,8 @@ function findComposerPill(rootDoc) {
   }
 
   // 兜底：从真实可编辑输入框往上找最紧凑的输入胶囊外框（止于 input-container 之前）
+  const fallbackMaxW = Math.min(window.innerWidth * 0.92, 1200);
+  const fallbackMaxH = Math.max(260, Math.min(window.innerHeight * 0.65, 560));
   const boxes = prompt ? [prompt] : rootDoc.querySelectorAll(
     'rich-textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"][data-lexical-editor="true"], textarea'
   );
@@ -3771,11 +3773,11 @@ function findComposerPill(rootDoc) {
     if ((!prompt && !isVisibleRect(r, 150, 20)) || r.bottom <= bottom) continue;
     let best = box;
     let cur = box.parentElement;
-    for (let depth = 0; depth < 6 && cur && cur !== rootDoc.body; depth++) {
+    for (let depth = 0; depth < 8 && cur && cur !== rootDoc.body; depth++) {
       const tag = cur.tagName.toLowerCase();
       if (tag === "input-container" || cur.classList?.contains("input-area-container")) break;
       const cr = cur.getBoundingClientRect();
-      if (cr.width > Math.min(window.innerWidth * 0.92, 980) || cr.height > 260) break;
+      if (cr.width > fallbackMaxW || cr.height > fallbackMaxH) break;
       if (cr.width >= 220 && cr.height >= 34) best = cur;
       if (tag === "form") break;
       cur = cur.parentElement;
@@ -3833,11 +3835,25 @@ function findModesInfo(rootDoc, pillRect) {
 }
 
 function detectPageTheme(doc) {
-  const bg = getComputedStyle(doc.body || doc.documentElement).backgroundColor || "";
-  const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-  if (!m) return null;
-  const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
-  return lum > 160 ? "light" : "dark";
+  const candidates = [
+    doc.body,
+    doc.documentElement,
+    doc.querySelector?.("bard-app, chat-app, main"),
+  ];
+  for (const node of candidates) {
+    if (!node) continue;
+    const bg = String(getComputedStyle(node).backgroundColor || "").trim();
+    if (!bg || bg === "transparent") continue;
+    const m = bg.match(
+      /rgba?\(\s*(\d+(?:\.\d+)?)\s*(?:,\s*|\s+)(\d+(?:\.\d+)?)\s*(?:,\s*|\s+)(\d+(?:\.\d+)?)\s*(?:[,/]\s*(\d*(?:\.\d+)?))?\s*\)/i
+    );
+    if (!m) continue;
+    const alpha = m[4] !== undefined && m[4] !== "" ? Number(m[4]) : 1;
+    if (!Number.isFinite(alpha) || alpha <= 0) continue;
+    const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+    return lum > 160 ? "light" : "dark";
+  }
+  return null;
 }
 
 const SHUTTLE_Z = 2147483000;
@@ -3921,7 +3937,13 @@ function isHomePage(doc, modes) {
 }
 
 function estimateMainCenterX(doc, vw) {
-  for (const sel of ["bard-sidenav", "side-navigation-v2", "mat-sidenav"]) {
+  for (const sel of [
+    '[data-test-id="side-nav"]',
+    '[data-testid="side-nav"]',
+    "bard-sidenav",
+    "side-navigation-v2",
+    "mat-sidenav",
+  ]) {
     const nav = doc.querySelector(sel);
     if (!nav) continue;
     const r = nav.getBoundingClientRect();
@@ -3934,6 +3956,7 @@ function estimateMainCenterX(doc, vw) {
 
 function findChatScroller(doc) {
   for (const sel of [
+    "[data-chat-scrollport]",
     'infinite-scroller[data-test-id="chat-history-container"]',
     "infinite-scroller.chat-history",
     "chat-window-content infinite-scroller",
@@ -3944,7 +3967,7 @@ function findChatScroller(doc) {
   const root = doc.querySelector("chat-window, main") || doc.body;
   let best = null;
   let bestArea = 0;
-  for (const node of root.querySelectorAll("infinite-scroller, [class*='chat-history'], [class*='scroll']")) {
+  for (const node of root.querySelectorAll("[data-chat-scrollport], infinite-scroller, [class*='chat-history'], [class*='scroll']")) {
     const r = node.getBoundingClientRect();
     if (r.width < 320 || r.height < 180) continue;
     const oy = getComputedStyle(node).overflowY;
@@ -7674,8 +7697,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function restorePaddedContainer() {
     if (!paddedContainer) return;
-    const { node, property, original } = paddedContainer;
-    node.style[property] = original;
+    const { node, property, original, applied } = paddedContainer;
+    if (applied) {
+      node.style[property] = original;
+    }
     node.removeAttribute("data-gb-padded");
     paddedContainer = null;
   }
@@ -7684,12 +7709,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   function findUpperInput(pill, rect, barHeight) {
     const x = rect.left + rect.width / 2;
     const fields = 'textarea, [contenteditable="true"], [role="textbox"], input[type="text"]';
+    const maxUpperH = Math.max(260, Math.min(window.innerHeight * 0.45, 420));
     let panel = null;
     for (const y of [rect.top - 24, rect.top - barHeight - 5]) {
       for (const node of document.elementsFromPoint?.(x, y) || []) {
         if (node === bottomHost || node === topHost || node.contains(pill)) continue;
         const r = node.getBoundingClientRect();
-        if (r.top >= rect.top || r.bottom > rect.bottom || r.width < 150 || r.height > 260) continue;
+        if (r.top >= rect.top || r.bottom > rect.bottom || r.width < 150 || r.height > maxUpperH) continue;
         if (node.matches(fields) || node.querySelector(fields)) panel = node;
       }
       if (panel) break;
@@ -7718,6 +7744,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         restorePaddedContainer();
         rect = pill.getBoundingClientRect();
       }
+      const restoredBottom = rect.bottom;
       if (needed) {
         const property = inputWrap.tagName === "FORM" ? "marginBottom" : "paddingBottom";
         const original = inputWrap.style[property] || "";
@@ -7725,14 +7752,24 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         inputWrap.style[property] = `${base + needed}px`;
         const shifted = pill.getBoundingClientRect();
         const overlaps = upper && shifted.top < upper.getBoundingClientRect().bottom + 4;
-        if (overlaps || shifted.bottom > vh - barHeight - 6) {
+        const reverted = Boolean(overlaps || shifted.bottom > vh - barHeight - 6);
+        if (reverted) {
           // 固定定位不随留白移动，或抬高后会碰到独立的回答框：撤回这次尝试。
           inputWrap.style[property] = original;
         } else {
           inputWrap.setAttribute("data-gb-padded", "1");
           rect = shifted;
         }
-        paddedContainer = { node: inputWrap, pill, property, original, needed, moved: naturalBottom - rect.bottom, upper };
+        paddedContainer = {
+          node: inputWrap,
+          pill,
+          property,
+          original,
+          needed,
+          moved: restoredBottom - rect.bottom,
+          upper,
+          applied: !reverted,
+        };
       }
     }
     if (rect.bottom < vh * 0.78) {
@@ -8371,7 +8408,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         state.pendingHomeActivatedAt = 0;
       }
       syncPolicySelection(true);
-      refreshAll(false, true);
       syncConnectorActiveState(false);
       renderBottom(true);
       if (state.drawerTab) renderTop();
@@ -11616,14 +11652,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (hostEl) {
       hostEl.setAttribute("data-gb-hijacked", "clicking");
     }
-    targetBtn.click();
-    if (hostEl) {
-      setTimeout(() => {
-        if (hostEl.getAttribute("data-gb-hijacked") === "clicking") {
-          hostEl.removeAttribute("data-gb-hijacked");
-          if (wasHidden) scanWebConsent();
-        }
-      }, 360);
+    try {
+      targetBtn.click();
+    } finally {
+      if (hostEl) {
+        setTimeout(() => {
+          if (!destroyed && hostEl.getAttribute("data-gb-hijacked") === "clicking") {
+            hostEl.removeAttribute("data-gb-hijacked");
+            if (wasHidden) scanWebConsent();
+          }
+        }, 360);
+      }
     }
   }
 
@@ -14940,7 +14979,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   const onResize = () => {
     realignAllInlineProgressCards();
-    if (!desktop) return scheduleTrack(200, true);
+    if (!desktop) return scheduleTrack(450, true);
     if (toolbarOnly) syncAnchors(false);
   };
   const onPopState = () => {
@@ -14965,6 +15004,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     ) {
       return;
     }
+    if (event.isTrusted === false) return;
     const clickedBtn = target?.closest?.("button");
     if (clickedBtn) {
       const btnHint = `${clickedBtn.getAttribute?.("aria-label") || ""} ${clickedBtn.textContent || ""}`.toLowerCase();
@@ -15050,7 +15090,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }, 220);
 
-  const CONSENT_CARD_SELECTOR = "remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]";
+  const CONSENT_CARD_SELECTOR =
+    'remy-confirmation-card-v2, remy-confirmation-card, section[data-test-id="confirmation-action-card"], [data-test-id="confirmation-action-card"], [data-testid="confirmation-action-card"], section.gem-banner-container, .gem-banner-container, gem-banner, [data-preview-consent-card]';
   const MAX_INSTANT_CONSENT_CHECKS = 24;
   const observer = new MutationObserver((records) => {
     if (document.hidden) {
@@ -15105,6 +15146,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           if (
             tag === "REMY-CONFIRMATION-CARD-V2" ||
             tag === "REMY-CONFIRMATION-CARD" ||
+            added.getAttribute?.("data-test-id") === "confirmation-action-card" ||
+            added.getAttribute?.("data-testid") === "confirmation-action-card" ||
             added.hasAttribute?.("data-preview-consent-card") ||
             added.matches?.(CONSENT_CARD_SELECTOR)
           ) {
