@@ -1934,62 +1934,63 @@ function makeDoc(...cards) {
   ovRm.destroy();
 }
 
-// 8. 灵动岛「激活工具」一键挂载 MCP 连接测试（菜单分区识名 / 保留已输入文字 / 防重复 / 自动识名 / 多候选弹窗 / 失败撤回 / 设置保存）
-{
-  const makeMenuItem = (label) => {
-    const item = new MockElement("div", { role: "menuitem", "aria-label": label }, label);
-    item._rect = { left: 420, top: 360, width: 280, height: 34, right: 700, bottom: 394 };
-    return item;
+const makeMenuItem = (label) => {
+  const item = new MockElement("div", { role: "menuitem", "aria-label": label }, label);
+  item._rect = { left: 420, top: 360, width: 280, height: 34, right: 700, bottom: 394 };
+  return item;
+};
+
+function makeGeminiMentionScene(menuSpecs, initialValue = "") {
+  const doc = makeDoc();
+  globalThis.document = doc;
+  globalThis.location = { pathname: "/app/demo-chat" };
+
+  const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
+  const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
+  editor.value = initialValue;
+  editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
+  pill.append(editor);
+  doc.body.children[0].append(pill);
+
+  let menuEl = null;
+  const picked = [];
+  let suppressedWhileMenuOpened = false;
+  const closeMenu = () => {
+    if (menuEl) {
+      menuEl.remove();
+      menuEl = null;
+    }
   };
 
-  function makeGeminiMentionScene(menuSpecs, initialValue = "") {
-    const doc = makeDoc();
-    globalThis.document = doc;
-    globalThis.location = { pathname: "/app/demo-chat" };
-
-    const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" });
-    pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
-    const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
-    editor.value = initialValue;
-    editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
-    pill.append(editor);
-    doc.body.children[0].append(pill);
-
-    let menuEl = null;
-    const picked = [];
-    let suppressedWhileMenuOpened = false;
-    const closeMenu = () => {
-      if (menuEl) {
-        menuEl.remove();
-        menuEl = null;
+  editor.addEventListener("input", () => {
+    const val = String(editor.value || "");
+    if (/^@(?:\s|$)/.test(val) && !menuEl) {
+      if (doc.documentElement.getAttribute("data-gb-activating-mention") === "1") {
+        suppressedWhileMenuOpened = true;
       }
-    };
-
-    editor.addEventListener("input", () => {
-      const val = String(editor.value || "");
-      if (/^@(?:\s|$)/.test(val) && !menuEl) {
-        if (doc.documentElement.getAttribute("data-gb-activating-mention") === "1") {
-          suppressedWhileMenuOpened = true;
-        }
-        menuEl = new MockElement("div", { role: "menu" });
-        menuEl._rect = { left: 360, top: 420, width: 320, height: 280, right: 680, bottom: 700 };
-        for (const label of menuSpecs) {
-          const item = makeMenuItem(label);
-          item.addEventListener("click", () => {
-            const cleanTitle = label.split(/[,，]/)[0].trim();
-            picked.push(cleanTitle);
-            // 模拟 Gemini 将头部 '@' 替换为官方 \ufeff<Name>\ufeff 芯片并保留原文字
-            editor.value = String(editor.value || "").replace(/^@\s?/, `\ufeff${cleanTitle}\ufeff `);
-            closeMenu();
-          });
-          menuEl.append(item);
-        }
-        doc.body.append(menuEl);
+      menuEl = new MockElement("div", { role: "menu" });
+      menuEl._rect = { left: 360, top: 420, width: 320, height: 280, right: 680, bottom: 700 };
+      for (const label of menuSpecs) {
+        const item = makeMenuItem(label);
+        item.addEventListener("click", () => {
+          const cleanTitle = label.split(/[,，]/)[0].trim();
+          picked.push(cleanTitle);
+          // 模拟 Gemini 将头部 '@' 替换为官方 \ufeff<Name>\ufeff 芯片并保留原文字
+          editor.value = String(editor.value || "").replace(/^@\s?/, `\ufeff${cleanTitle}\ufeff `);
+          closeMenu();
+        });
+        menuEl.append(item);
       }
-    });
+      doc.body.append(menuEl);
+    }
+  });
 
-    return { doc, pill, editor, picked, closeMenu, wasSuppressed: () => suppressedWhileMenuOpened };
-  }
+  return { doc, pill, editor, picked, closeMenu, wasSuppressed: () => suppressedWhileMenuOpened };
+}
+
+// 8. 灵动岛「激活工具」一键挂载 MCP 连接测试（菜单分区识名 / 保留已输入文字 / 防重复 / 自动识名 / 多候选弹窗 / 失败撤回 / 设置保存）
+{
 
   // 8A. 菜单分区解析：正确隔离 Skill、内置 Google 应用与自定义 MCP
   {
@@ -7193,12 +7194,28 @@ function makeDoc(...cards) {
   assert.equal(resQt2.status, "activated", "Quick Tunnel 重启换域后应直接命中共享桶名称");
   assert.equal(scene.editor.value, "\ufeffQuick Tunnel MCP\ufeff ");
 
-  // 6) 外部 map 变更超过上限（32 条）时自动限容裁剪，且不影响当前 origin 的自定义名
+  // 6) 外部 map 变更超过上限（32 条）时自动限容裁剪，且不影响当前 origin 的自定义名与未保存草稿
+  const bottom = scene.doc.querySelector('[data-gemini-bridge-host="bottom"]');
+  const settingsBtn = bottom?._shadow?.querySelector('[data-action="open-settings"]');
+  assert.ok(settingsBtn, "应存在打开设置按钮");
+  settingsBtn.click();
+  const moreToggle = top._shadow.querySelector(".gb-more-toggle");
+  assert.ok(moreToggle, "设置抽屉应存在更多设置切换按钮");
+  moreToggle.click();
+  const draftInput = top._shadow.querySelector('[data-field="connector-name"]');
+  assert.ok(draftInput, "更多设置中应渲染连接名称输入框");
+  draftInput.value = "Unsaved Draft";
+  draftInput.dispatchEvent({ type: "input" });
+
   const oversized = {};
   for (let i = 0; i < 40; i++) oversized[`https://host-${i}.example.com`] = `Host ${i}`;
   oversized["https://*.trycloudflare.com"] = "Quick Tunnel MCP";
   onMapChangeCb?.(oversized);
   await new Promise((r) => setTimeout(r, 30));
+  const draftInputAfter = top._shadow.querySelector('[data-field="connector-name"]');
+  assert.equal(draftInputAfter?.value ?? draftInputAfter?.getAttribute("value"), "Unsaved Draft", "外部 map 变更不得冲掉用户正在编辑的连接名称草稿");
+  settingsBtn.click();
+
   ov.deactivateConnector();
   scene.editor.value = "";
   const resAfterCap = await ov.activateConnector();
@@ -7222,7 +7239,7 @@ function makeDoc(...cards) {
   // 8) 老用户 map 为空时清空旧全局自定义名 -> 同步清理 legacyConnectorName，下次刷新不再“幽灵复活”
   let legacyOnly = "Old Custom MCP";
   let emptyMap = {};
-  const clearScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Bridge", "查看所有关联应用"], "");
+  const clearScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Bridge", "Other Custom MCP", "查看所有关联应用"], "");
   const clearTransport = {
     mode: "extension",
     defaultConnectorName: "Gemini Bridge",
@@ -7278,6 +7295,266 @@ function makeDoc(...cards) {
   assert.equal(afterClearRes.status, "activated", "刷新后应使用默认 Gemini Bridge 直接激活而非复活旧名");
   assert.equal(clearScene.editor.value, "\ufeffGemini Bridge\ufeff ");
   clearOv.destroy();
+
+  // 9) 并发加载防闪跳（connectorMapLoaded 守卫）：getConnectorName() 先于 getConnectorNameMap() 返回时，
+  // 首帧不得误回退 legacyConnectorName，待 map 加载完成后再按分域配置或空 map 回退解析
+  {
+    const makeDash = (origin) => ({
+      service: { state: "ready", version: "0.3.0", port: 47645, origin },
+      enforcement: "active",
+      capabilities: { workspaceAdd: true },
+      projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+      connections: [{ id: "conn-1", label: "Gemini · demo" }],
+      policies: [
+        {
+          projectId: "demo-app",
+          connectionId: "conn-1",
+          revision: 1,
+          policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+        },
+      ],
+      plugins: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    });
+
+    let resolvePendingMap = null;
+    const flickerScene = makeGeminiMentionScene(
+      ["Gmail, Email", "Gemini Legacy", "Gemini Env A", "查看所有关联应用"],
+      ""
+    );
+    const flickerOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "Gemini Bridge",
+        getConnectorName: async () => "Gemini Legacy",
+        setConnectorName: async () => {},
+        getConnectorNameMap: () =>
+          new Promise((resolve) => {
+            resolvePendingMap = resolve;
+          }),
+        setConnectorNameMap: async () => {},
+        getDashboard: async () => makeDash("https://env-a.example.com"),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // map 尚未返回时，尽管菜单里有 "Gemini Legacy"，也不应误回退激活旧全局名
+    const beforeMapRes = await flickerOv.activateConnector();
+    assert.equal(beforeMapRes.status, "needs_choice", "getConnectorNameMap 未返回前不得闪跳回退 legacyConnectorName");
+    flickerScene.closeMenu();
+
+    // map 返回 env-a 映射后，直接命中 "Gemini Env A"
+    resolvePendingMap?.({ "https://env-a.example.com": "Gemini Env A" });
+    await new Promise((r) => setTimeout(r, 40));
+    flickerOv.deactivateConnector();
+    flickerScene.editor.value = "";
+    const afterMapRes = await flickerOv.activateConnector();
+    assert.equal(afterMapRes.status, "activated", "map 加载完成后应直接激活分域配置名称");
+    assert.equal(flickerScene.editor.value, "\ufeffGemini Env A\ufeff ");
+    flickerOv.destroy();
+
+    // map 返回空对象 {} 后，平滑回退激活 legacyConnectorName
+    let resolveEmptyMap = null;
+    const fallbackScene = makeGeminiMentionScene(
+      ["Gmail, Email", "Gemini Legacy", "查看所有关联应用"],
+      ""
+    );
+    const fallbackOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "Gemini Bridge",
+        getConnectorName: async () => "Gemini Legacy",
+        setConnectorName: async () => {},
+        getConnectorNameMap: () =>
+          new Promise((resolve) => {
+            resolveEmptyMap = resolve;
+          }),
+        setConnectorNameMap: async () => {},
+        getDashboard: async () => makeDash("https://env-a.example.com"),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    resolveEmptyMap?.({});
+    await new Promise((r) => setTimeout(r, 40));
+    const fallbackRes = await fallbackOv.activateConnector();
+    assert.equal(fallbackRes.status, "activated", "空 map 加载完成后应回退激活旧版全局连接名");
+    assert.equal(fallbackScene.editor.value, "\ufeffGemini Legacy\ufeff ");
+    fallbackOv.destroy();
+  }
+
+  // 10) 清空旧全局名竞态：初始 getConnectorName() 尚未返回前用户清空名称，应仍推进写版本并持久化 ""，防止旧名复活
+  {
+    let resolveSlowLegacy = null;
+    const persistedLegacyCalls = [];
+    const raceScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Bridge", "Old Custom MCP", "查看所有关联应用"], "");
+    const raceOv = mountGeminiBridgeOverlay({
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "Gemini Bridge",
+        getConnectorName: () =>
+          new Promise((resolve) => {
+            resolveSlowLegacy = resolve;
+          }),
+        setConnectorName: async (v) => {
+          persistedLegacyCalls.push(v);
+        },
+        getConnectorNameMap: async () => ({}),
+        setConnectorNameMap: async () => {},
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.3.0", port: 47645, origin: "https://race.example.com" },
+          enforcement: "active",
+          capabilities: { workspaceAdd: true },
+          projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+          connections: [{ id: "conn-1", label: "Gemini · demo" }],
+          policies: [
+            {
+              projectId: "demo-app",
+              connectionId: "conn-1",
+              revision: 1,
+              policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+            },
+          ],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          lastToolCall: null,
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+      shadowMode: "open",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 通过设置抽屉在 getConnectorName() 返回前清空名称
+    const raceBottom = raceScene.doc.querySelector('[data-gemini-bridge-host="bottom"]');
+    const raceTop = raceScene.doc.querySelector('[data-gemini-bridge-host="top"]');
+    raceBottom._shadow.querySelector('[data-action="open-settings"]').click();
+    raceTop._shadow.querySelector(".gb-more-toggle").click();
+    const raceInput = raceTop._shadow.querySelector('[data-field="connector-name"]');
+    assert.ok(raceInput, "应渲染连接名称输入框");
+    raceInput.value = "";
+    raceInput.dispatchEvent({ type: "input" });
+    raceInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(persistedLegacyCalls.includes(""), "在旧全局名尚未异步加载完时清空，也必须持久化空字符串并推进写版本");
+
+    // 迟到的旧全局名返回后不得复活覆盖
+    resolveSlowLegacy?.("Old Custom MCP");
+    await new Promise((r) => setTimeout(r, 40));
+    await raceOv.refresh(false);
+    await new Promise((r) => setTimeout(r, 40));
+    const afterRaceRes = await raceOv.activateConnector();
+    assert.equal(afterRaceRes.status, "activated", "迟到的旧全局名不得复活，应保持默认 Gemini Bridge");
+    assert.equal(raceScene.editor.value, "\ufeffGemini Bridge\ufeff ");
+    raceOv.destroy();
+  }
+
+  // 11) 非 extension 模式初始化：同步读取 localStorage 不触发 TDZ，且过滤非连接菜单文本
+  {
+    const origLS = globalThis.localStorage;
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    try {
+      store.set("gemini_bridge_connector_name", "上传文件");
+      const previewScene1 = makeGeminiMentionScene(["Gmail, Email", "Gemini Bridge", "查看所有关联应用"], "");
+      const previewOv1 = mountGeminiBridgeOverlay({
+        transport: {
+          mode: "preview",
+          defaultConnectorName: "Gemini Bridge",
+          getDashboard: async () => ({
+            service: { state: "ready", version: "0.3.0", port: 47645, origin: "https://preview.example.com" },
+            enforcement: "active",
+            capabilities: { workspaceAdd: true },
+            projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+            connections: [{ id: "conn-1", label: "Gemini · demo" }],
+            policies: [
+              {
+                projectId: "demo-app",
+                connectionId: "conn-1",
+                revision: 1,
+                policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+              },
+            ],
+            plugins: [],
+            pendingCount: 0,
+            activeCalls: [],
+            lastToolCall: null,
+          }),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+        },
+        shadowMode: "open",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const pBottom1 = previewScene1.doc.querySelector('[data-gemini-bridge-host="bottom"]');
+      const pTop1 = previewScene1.doc.querySelector('[data-gemini-bridge-host="top"]');
+      pBottom1._shadow.querySelector('[data-action="open-settings"]').click();
+      pTop1._shadow.querySelector(".gb-more-toggle").click();
+      assert.equal(
+        pTop1._shadow.querySelector('[data-field="connector-name"]')?.getAttribute("value"),
+        "Gemini Bridge",
+        "非 extension 模式读取 localStorage 时应过滤非连接菜单文本并回退默认名"
+      );
+      previewOv1.destroy();
+
+      store.set("gemini_bridge_connector_name", "Preview Custom MCP");
+      const previewScene2 = makeGeminiMentionScene(["Gmail, Email", "Preview Custom MCP", "查看所有关联应用"], "");
+      const previewOv2 = mountGeminiBridgeOverlay({
+        transport: {
+          mode: "preview",
+          defaultConnectorName: "Gemini Bridge",
+          getDashboard: async () => ({
+            service: { state: "ready", version: "0.3.0", port: 47645, origin: "https://preview.example.com" },
+            enforcement: "active",
+            capabilities: { workspaceAdd: true },
+            projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+            connections: [{ id: "conn-1", label: "Gemini · demo" }],
+            policies: [
+              {
+                projectId: "demo-app",
+                connectionId: "conn-1",
+                revision: 1,
+                policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+              },
+            ],
+            plugins: [],
+            pendingCount: 0,
+            activeCalls: [],
+            lastToolCall: null,
+          }),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+        },
+        shadowMode: "open",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const pBottom2 = previewScene2.doc.querySelector('[data-gemini-bridge-host="bottom"]');
+      const pTop2 = previewScene2.doc.querySelector('[data-gemini-bridge-host="top"]');
+      pBottom2._shadow.querySelector('[data-action="open-settings"]').click();
+      pTop2._shadow.querySelector(".gb-more-toggle").click();
+      assert.equal(
+        pTop2._shadow.querySelector('[data-field="connector-name"]')?.getAttribute("value"),
+        "Preview Custom MCP",
+        "非 extension 模式同步初始化应正确填充合法的 localStorage 连接名称草稿"
+      );
+      previewOv2.destroy();
+    } finally {
+      globalThis.localStorage = origLS;
+    }
+  }
 }
 
 await import("./test_notifications.mjs");
