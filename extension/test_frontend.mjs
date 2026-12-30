@@ -7037,6 +7037,63 @@ function makeDoc(...cards) {
       modeOv.destroy();
     }
   }
+
+  // 11) Returning to a background idle Tab B within 60s of Tab A's rejection must NOT auto-rebind.
+  const tabBScene = makeRebindScene("/app/auto-rebind-tab-b");
+  const tabBDash = await new MockWorkbenchBackend("single_workspace").getDashboard();
+  tabBDash.capabilities.sessionTickets = true;
+  tabBDash.service.origin = "https://env-tabb.example";
+  const tabBCid = tabBDash.connections[0].id;
+  tabBDash.chatSessions = [{ connectionId: tabBCid, chatPath: "/app/auto-rebind-tab-b", sessionToken: token }];
+  tabBDash.ticketRejections = [{ connectionId: tabBCid, seq: 1, rejectedAt: new Date().toISOString() }];
+  let tabBTicketCalls = 0;
+  const tabBOv = mountGeminiBridgeOverlay({
+    shadowMode: "open",
+    transport: {
+      mode: "extension",
+      defaultConnectorName: name,
+      getDashboard: async () => tabBDash,
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [] }),
+      chatTicket: async () => {
+        tabBTicketCalls += 1;
+        return { sessionToken: token };
+      },
+    },
+  });
+  try {
+    await tabBOv.refresh();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(tabBTicketCalls, 0);
+
+    // Tab B goes to background -> visibilitychange clears its ticketRejectionBaseline.
+    tabBScene.doc.hidden = true;
+    tabBScene.doc.visibilityState = "hidden";
+    for (const fn of tabBScene.doc._listeners.get("visibilitychange") || []) fn();
+
+    // While Tab B is hidden (no poll ran), Tab A triggers rejection seq=2.
+    tabBDash.ticketRejections = [{ connectionId: tabBCid, seq: 2, rejectedAt: new Date().toISOString() }];
+
+    // User switches back to Tab B within 60s -> visibilitychange triggers silent refresh.
+    tabBScene.doc.hidden = false;
+    tabBScene.doc.visibilityState = "visible";
+    for (const fn of tabBScene.doc._listeners.get("visibilitychange") || []) fn();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(tabBTicketCalls, 0, "returning to hidden idle Tab B must re-baseline instead of auto-rebinding Tab A's rejection");
+    assert.equal(tabBScene.editor.textContent.trim(), "");
+
+    // A subsequent fresh rejection seq=3 while Tab B is visible still triggers auto-rebind normally.
+    tabBDash.ticketRejections = [{ connectionId: tabBCid, seq: 3, rejectedAt: new Date().toISOString() }];
+    await tabBOv.refresh();
+    for (let i = 0; i < 40 && tabBTicketCalls === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(tabBTicketCalls >= 1, "fresh rejection after Tab B re-baselines must still auto-rebind");
+    assert.ok(tabBScene.editor.textContent.includes("会话编号：" + token));
+  } finally {
+    tabBOv.destroy();
+  }
 }
 
 // 浏览器插件（无桌面胶囊，如 Linux）下的连接选项卡片渲染与保存测试

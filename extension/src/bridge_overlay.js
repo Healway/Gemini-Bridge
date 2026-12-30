@@ -14815,6 +14815,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         trackRaf = 0;
       }
       clearTimeout(mutateTimer);
+      ticketRejectionBaseline.clear();
       updateBackgroundCompletionTracker();
       return;
     }
