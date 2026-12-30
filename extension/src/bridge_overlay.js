@@ -6695,7 +6695,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
-  async function fillCurrentChatTicketLocked(pathname, cid, fallbackDraftToken = null, { headerMode = false, mention = "" } = {}) {
+  async function fillCurrentChatTicketLocked(pathname, cid, fallbackDraftToken = null, { headerMode = false, mention = "", toastKey = "" } = {}) {
     const editor = findComposerEditor(document, cachedFound?.pill || null);
     if (!editor || !cid) throw new Error(tr("overlay.errSelectConnAndEditor"));
     const lexical = isLexicalEditor(editor);
@@ -6773,7 +6773,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (isHomeUrlPath(pathname)) {
       pendingHomeTicket = { cid, token: reply.sessionToken, marker: formatTicketMarker(reply.sessionToken) };
     }
-    showToast(tr("overlay.toastTokenFilled"), "ok");
+    showToast(tr(toastKey || "overlay.toastTokenFilled"), "ok");
     refreshAll(false, true);
   }
   function loadPathSet(key, targetSet, fallbackStorage = null) {
@@ -7118,7 +7118,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return res;
   }
 
-  async function triggerActivateConnector(overrideName = "") {
+  async function triggerActivateConnector(overrideName = "", { silent = false, ticketToastKey = "" } = {}) {
     if (state.activatingConnector) return { status: "busy" };
     const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
     if (toolbarOnly) return updateDesktopConnector(targetName, true);
@@ -7126,7 +7126,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
     const isCurrent = () => !destroyed && location.pathname === activationPath && state.selectedConnectionId === activationCid;
-    state.connectorPicker = null;
+    if (!silent) state.connectorPicker = null;
     renderBottom();
     renderTop();
     try {
@@ -7140,7 +7140,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         beforeRestore: shouldFillTicket
           ? async ({ stashedDraft, name }) => {
               const stashedToken = stashedDraft ? extractTicketTokens(stashedDraft)[0] || null : null;
-              await fillCurrentChatTicket(activationPath, activationCid, stashedToken, { headerMode: true, mention: name });
+              await fillCurrentChatTicket(activationPath, activationCid, stashedToken, {
+                headerMode: true,
+                mention: name,
+                toastKey: ticketToastKey,
+              });
               ticketFilledInHook = true;
             }
           : null,
@@ -7160,9 +7164,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           triggerActivateMorph();
         }
         if (shouldFillTicket && !ticketFilledInHook) {
-          await fillCurrentChatTicket(activationPath, activationCid, null, { mention: res.name });
+          await fillCurrentChatTicket(activationPath, activationCid, null, {
+            mention: res.name,
+            toastKey: ticketToastKey,
+          });
         } else if (ticketFilledInHook) {
-          // fillCurrentChatTicket 已提示「凭证已填入草稿，请检查后发送」
+          // fillCurrentChatTicket 已提示「凭证已填入草稿，请检查后发送」（或自定义 ticketToastKey）
         } else if (res.status === "already_active") {
           showToast(tr("overlay.toastAlreadyAttached", { name: res.name }), "ok");
         } else if (res.autoDetected) {
@@ -7170,27 +7177,29 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         } else {
           showToast(tr("overlay.toastActivated", { name: res.name }), "ok");
         }
-      } else if (res.status === "needs_choice") {
-        state.connectorPicker = {
-          candidates: res.candidates || [],
-          draft: effectiveConnectorName(),
-          error: "",
-        };
-        showToast(tr("overlay.toastMultipleConns"), "info");
-      } else if (res.status === "no_editor") {
-        showToast(tr("overlay.toastNoEditor"), "error");
-      } else if (res.status === "menu_timeout") {
-        showToast(tr("overlay.toastNoMentionMenu"), "error");
-      } else {
-        state.connectorPicker = {
-          candidates: [],
-          draft: effectiveConnectorName(),
-          error: tr("overlay.errConnNotInMenu", { name: targetName }),
-        };
+      } else if (!silent) {
+        if (res.status === "needs_choice") {
+          state.connectorPicker = {
+            candidates: res.candidates || [],
+            draft: effectiveConnectorName(),
+            error: "",
+          };
+          showToast(tr("overlay.toastMultipleConns"), "info");
+        } else if (res.status === "no_editor") {
+          showToast(tr("overlay.toastNoEditor"), "error");
+        } else if (res.status === "menu_timeout") {
+          showToast(tr("overlay.toastNoMentionMenu"), "error");
+        } else {
+          state.connectorPicker = {
+            candidates: [],
+            draft: effectiveConnectorName(),
+            error: tr("overlay.errConnNotInMenu", { name: targetName }),
+          };
+        }
       }
       return res;
     } catch (err) {
-      if (!destroyed) showToast(err?.message || tr("overlay.toastActivateFailed"), "error");
+      if (!destroyed && !silent) showToast(err?.message || tr("overlay.toastActivateFailed"), "error");
       return { status: "error", message: err?.message || "" };
     } finally {
       if (destroyed) return;
@@ -7401,6 +7410,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   let chatBarLift = 0;
   let lastIsHomeMode = isHomePage(document, null);
   let lastPathname = location.pathname || "/";
+  const ticketRejectionBaseline = new Map();
+  const ticketRejectionAttempts = new Map();
+  let ticketRejectionChatPath = lastPathname;
+  let lastAutoRebindAt = 0;
   let lastStableRect = null;
   const shuttleState = {
     active: false,
@@ -8129,6 +8142,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (standalone) pendingHomeTicket = null;
       const prevPath = lastPathname;
       lastPathname = curPath;
+      ticketRejectionChatPath = curPath;
+      ticketRejectionBaseline.clear();
       forceRescan = true;
       // 上一个会话的光晕不能在新会话里继续渐隐。
       state.glowActiveSince = 0;
@@ -14271,6 +14286,90 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   let queuedRefreshPromise = null;
   let queuedRefreshResolve = null;
 
+  function normalizeRebindOriginKey(rawOrigin) {
+    const raw = String(rawOrigin || "").trim();
+    if (!raw) return "";
+    try {
+      return new URL(raw).origin.toLowerCase();
+    } catch {
+      return raw.replace(/\/+$/, "").toLowerCase();
+    }
+  }
+
+  function maybeAutoRebindOnTicketRejection(dash) {
+    const curPath = location.pathname || "/";
+    if (curPath !== ticketRejectionChatPath) {
+      ticketRejectionChatPath = curPath;
+      ticketRejectionBaseline.clear();
+    }
+    if (desktop || transport.reviewOnly || destroyed || state.activatingConnector || state.connectorPicker) return;
+    if (!Array.isArray(dash?.ticketRejections)) return;
+    const cid = state.selectedConnectionId;
+    if (!cid) return;
+    const scopeKey = `${normalizeRebindOriginKey(dash?.service?.origin)}::${cid}`;
+    const entry = dash.ticketRejections.find((item) => item && item.connectionId === cid);
+    const seq = Number(entry?.seq) || 0;
+    if (!ticketRejectionBaseline.has(scopeKey)) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    const prevSeq = ticketRejectionBaseline.get(scopeKey) || 0;
+    if (seq <= prevSeq) {
+      if (seq < prevSeq) ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    const rejectedMs = Date.parse(entry?.rejectedAt || "");
+    if (!Number.isFinite(rejectedMs) || Date.now() - rejectedMs > 60_000) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    if (document.visibilityState === "hidden") {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    if (!dash?.capabilities?.sessionTickets || !transport.chatTicket) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    if (isHomeUrlPath(curPath) || !isConnectorActiveNow()) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    if (isGeminiGenerating(document)) return;
+    const now = Date.now();
+    const attemptRec = ticketRejectionAttempts.get(scopeKey) || { count: 0, windowStart: now };
+    if (now - attemptRec.windowStart > 300_000) {
+      attemptRec.count = 0;
+      attemptRec.windowStart = now;
+    }
+    if (attemptRec.count >= 2) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    const editor = findComposerEditor(document, cachedFound?.pill || findComposerPill(document)?.pill || null);
+    if (!editor) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    const rawDraftText = getEditorPlainText(editor).replace(/\uFEFF[^\uFEFF]*\uFEFF/g, "").trim();
+    if (rawDraftText.length > 0) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    if (now - lastAutoRebindAt < 15_000) {
+      ticketRejectionBaseline.set(scopeKey, seq);
+      return;
+    }
+    ticketRejectionBaseline.set(scopeKey, seq);
+    lastAutoRebindAt = now;
+    attemptRec.count += 1;
+    ticketRejectionAttempts.set(scopeKey, attemptRec);
+    void triggerActivateConnector("", {
+      silent: true,
+      ticketToastKey: "overlay.toastAutoRebindTicket",
+    });
+  }
+
   async function refreshAll(resetDraft = false, silent = false) {
     if (destroyed) return;
     if (state.loading) {
@@ -14303,6 +14402,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       // 等待审批、活动列表时工具栏可能已可点击；先同步连接，避免激活途中从空 ID 切到默认连接。
       syncPolicySelection(resetDraft);
       maybeAutoSyncSessionTitle(dash);
+      maybeAutoRebindOnTicketRejection(dash);
       if (dash.driveRootsLocked || dash.driveRootsAllowed) {
         state.driveRootsConfirm = false;
         if (state.workspaceAddForm?.drivePrompt) {
@@ -14715,6 +14815,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         trackRaf = 0;
       }
       clearTimeout(mutateTimer);
+      ticketRejectionBaseline.clear();
       updateBackgroundCompletionTracker();
       return;
     }

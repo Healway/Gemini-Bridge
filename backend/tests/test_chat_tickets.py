@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -886,3 +888,88 @@ class ChatTicketTests(unittest.TestCase):
                     permissions.verify_ticket(info_ro)
 
             asyncio.run(exercise())
+
+    def test_ticket_rejection_recorded_in_dashboard_and_increments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = Store(root / "control.sqlite3")
+            origin = "https://reject-signal.example"
+            store.sync_links(origin, {"link-r1": "Gemini · r1", "link-r2": "Gemini · r2"})
+
+            # Before any chat session exists, missing token is allowed and records no rejection.
+            self.assertIsNone(store.check_chat_ticket("link-r1", None))
+            dash0 = store.dashboard(origin)
+            self.assertEqual(dash0["ticketRejections"], [])
+
+            # Once a chat session exists on link-r1, missing/invalid token raises and increments seq.
+            token = store.chat_ticket(origin, "link-r1", "/app/chat-r1")["sessionToken"]
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-r1", None)
+            dash1 = store.dashboard(origin)
+            self.assertEqual(len(dash1["ticketRejections"]), 1)
+            self.assertEqual(dash1["ticketRejections"][0]["connectionId"], "link-r1")
+            self.assertEqual(dash1["ticketRejections"][0]["seq"], 1)
+            self.assertTrue(dash1["ticketRejections"][0]["rejectedAt"])
+
+            # Valid ticket must not increment seq.
+            self.assertIsNotNone(store.check_chat_ticket("link-r1", token))
+            dash2 = store.dashboard(origin)
+            self.assertEqual(dash2["ticketRejections"][0]["seq"], 1)
+
+            # Invalid token within 5s cooldown is throttled; past cooldown increments seq.
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-r1", "GB-0000-0000-0000")
+            self.assertEqual(store.dashboard(origin)["ticketRejections"][0]["seq"], 1)
+            store._ticket_reject_last_ts["link-r1"] -= 10.0
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-r1", "GB-0000-0000-0000")
+            dash3 = store.dashboard(origin)
+            self.assertEqual(dash3["ticketRejections"][0]["seq"], 2)
+
+            # Unrelated origin must not see link-r1 rejections.
+            self.assertEqual(store.dashboard("https://other-origin.example")["ticketRejections"], [])
+
+    def test_ticket_rejection_non_blocking_under_write_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            db_path = root / "control.sqlite3"
+            store = Store(db_path)
+            origin = "https://reject-lock.example"
+            store.sync_links(origin, {"link-lock": "Gemini · lock"})
+            store.chat_ticket(origin, "link-lock", "/app/chat-lock")
+
+            blocker = sqlite3.connect(db_path, isolation_level=None)
+            try:
+                blocker.execute("BEGIN IMMEDIATE")
+                t0 = time.monotonic()
+                with self.assertRaises(PermissionError):
+                    store.check_chat_ticket("link-lock", "GB-0000-0000-0000")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"rejection write stalled hot path for {elapsed:.3f}s")
+            finally:
+                try:
+                    blocker.execute("ROLLBACK")
+                finally:
+                    blocker.close()
+
+            # Failed best-effort write backs off to ~0.5s rather than the full 5s throttle window.
+            self.assertEqual(store.dashboard(origin)["ticketRejections"], [])
+            time.sleep(0.6)
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-lock", "GB-0000-0000-0000")
+            rows = store.dashboard(origin)["ticketRejections"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["connectionId"], "link-lock")
+            self.assertEqual(rows[0]["seq"], 1)
+
+    def test_ticket_rejection_cache_pruned_to_max_entries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = Store(root / "control.sqlite3")
+            origin = "https://reject-prune.example"
+            links = {f"link-p-{i}": f"Gemini · p-{i}" for i in range(5)}
+            store.sync_links(origin, links)
+            for i in range(320):
+                store._record_ticket_rejection(f"cid-prune-{i}")
+            self.assertLessEqual(len(store._ticket_reject_last_ts), 256)
+

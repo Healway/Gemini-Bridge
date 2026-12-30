@@ -625,6 +625,7 @@ export default Object.freeze({
   "overlay.errWaitHistory": "请等聊天记录加载后再点「填入凭证」。",
   "overlay.errChatOrEditorSwitched": "聊天或输入框已切换，请在当前聊天重新点「填入凭证」。",
   "overlay.toastTokenFilled": "会话编号已填入草稿，请检查后发送",
+  "overlay.toastAutoRebindTicket": "检测到会话凭证缺失或失效，已自动重填至草稿，请检查后发送",
   "overlay.barAriaCompact": "展开 Gemini Bridge 控制台",
   "overlay.barAria": "Gemini Bridge 控制台",
   "overlay.islandHintOffline": "Gemini Bridge（本机离线，悬停或点击展开）",

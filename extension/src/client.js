@@ -60,6 +60,7 @@ function normalizeDashboard(raw) {
     ownerNotes: Array.isArray(raw?.ownerNotes) ? raw.ownerNotes : [],
     progressUpdates: Array.isArray(raw?.progressUpdates) ? raw.progressUpdates : [],
     chatSessions: Array.isArray(raw?.chatSessions) ? raw.chatSessions : [],
+    ticketRejections: Array.isArray(raw?.ticketRejections) ? raw.ticketRejections : [],
     uiLanguage: raw?.uiLanguage && typeof raw.uiLanguage === "object" ? raw.uiLanguage : null,
     mode: raw?.mode ?? (IS_LIVE ? "local" : "preview"),
   };

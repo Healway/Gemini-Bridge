@@ -625,6 +625,7 @@ export default Object.freeze({
   "overlay.errWaitHistory": "Please wait for chat history to load before clicking Insert token.",
   "overlay.errChatOrEditorSwitched": "Chat or input box switched; please click Insert token in the current chat.",
   "overlay.toastTokenFilled": "Session token inserted into draft. Review and send.",
+  "overlay.toastAutoRebindTicket": "Session token was missing or expired — re-inserted into draft. Review and send.",
   "overlay.barAriaCompact": "Expand Gemini Bridge console",
   "overlay.barAria": "Gemini Bridge console",
   "overlay.islandHintOffline": "Gemini Bridge (Local service offline; hover or click to expand)",
